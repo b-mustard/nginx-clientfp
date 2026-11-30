@@ -9,9 +9,9 @@ Sources, read on 2026-11-30:
   - two implementations: the Zeek script `zeek/scripts/fingerprints/ja4t/main.zeek` and the Wireshark plugin
     `wireshark/source/packet-ja4.c`.
 
-FoxIO publishes no written JA4T specification. This document describes the method in our own words and copies no
-text or picture from FoxIO (decision 049). The fingerprint values in section 5 are published values, quoted as test
-data.
+FoxIO publishes no written JA4T specification. This document describes the method in our own words. It copies no
+text, picture or code from FoxIO (decision 049). The fingerprint values in section 5 are published values, quoted as
+test data.
 
 JA4T is a passive fingerprint of the TCP stack of a client. It uses four values from the first packet of the
 connection, the SYN: the window size, the list of TCP options, the maximum segment size and the window scale. The
@@ -29,12 +29,18 @@ operating system or device, and it can show a tunnel, a VPN or a proxy between t
   business use counts as non-commercial if the user does not monetize the software directly. A hosted or managed
   service for others does not count, and a use that gets fees, directly or indirectly, does not count. Commercial
   use needs an OEM license from FoxIO.
-- FoxIO's License FAQ permits the combination of JA4+ with software under a permissive license such as BSD. The
-  JA4+ part keeps the FoxIO License, and the `LICENSE` file or a `NOTICE` file must include and identify it.
-- nginx-clientfp is BSD-2-Clause (decision 043). Decide how to handle the FoxIO License and the patent claim before
-  JA4T goes into the module, and record the decision. This section gives FoxIO's statements. It is not legal advice.
+- FoxIO's License FAQ permits the combination of FoxIO-licensed JA4+ code with software under a permissive license
+  such as BSD. The JA4+ part keeps the FoxIO License, and the `LICENSE` file or a `NOTICE` file must include and
+  identify it. nginx-clientfp does not use this possibility: see the next point.
+- nginx-clientfp is BSD-2-Clause (decision 043), and it copies no code under the FoxIO License 1.1 (decision 049):
+  not the Zeek script, not the Wireshark plugin and no other JA4+ implementation. It does not translate or adapt
+  their code either. Write a JA4T implementation from this document, so that the code of the project stays free of
+  FoxIO's copyright.
+- That rule is about copyright only. Decide about the patent claim before JA4T goes into the module, and record the
+  decision. This section gives FoxIO's statements. It is not legal advice.
 
-This document itself is our own text, under the license of the project.
+This document itself is our own text, under the license of the project. It describes the behavior of FoxIO's
+implementations in our own words and contains none of their code.
 
 ## 1. Format
 
