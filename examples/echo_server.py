@@ -48,6 +48,7 @@ FINGERPRINT_HEADERS = (
     "X-Client-HTTP2-FP",
     "X-Client-HTTP2-FP-Hash",
     "X-Client-HTTP2-FP-Overflow",
+    "X-Client-JA4T",
 )
 
 
