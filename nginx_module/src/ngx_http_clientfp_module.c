@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026 nginx-clientfp contributors
  *
- * ngx_http_clientfp_module: JA4, nDPI TLSFP and HTTP/2 (Akamai) client fingerprints for nginx.
+ * ngx_http_clientfp_module: JA4, nDPI TLSFP, HTTP/2 (Akamai) and JA4T (TCP) client fingerprints for nginx.
  *
  * Directives
  *   clientfp on | off;                        http        default on
@@ -13,6 +13,7 @@
  *   $clientfp_ja4 $clientfp_ja4_r $clientfp_ja4_o $clientfp_ja4_ro
  *   $clientfp_tlsfp $clientfp_tlsfp_registry
  *   $clientfp_http2 $clientfp_http2_hash $clientfp_http2_overflow
+ *   $clientfp_ja4t
  *
  * ClientHello capture (decision 030), independent of the TLS library: the patched nginx calls
  * ngx_http_clientfp_tls_hello() before the TLS handshake of a TCP connection starts (the module peeks at the
@@ -27,6 +28,12 @@
  * HTTP/2: the patched ngx_http_v2.c calls the ngx_http_clientfp_h2_*() hooks below
  * (patches/nginx/<line>/); without the patch the module builds with JA4 only.
  *
+ * JA4T (doc/ja4t.md, decision 051): at start and at each reload, ngx_http_clientfp_init_module() sets TCP_SAVE_SYN
+ * on the TCP listening sockets of the http block (clears it with clientfp off), so the kernel keeps a copy of each
+ * client's SYN. The first use of $clientfp_ja4t on a connection reads the copy (TCP_SAVED_SYN, which frees it) and
+ * keeps the fingerprint (clientfp_ja4t.c) at hc->clientfp. Linux only, and only with the ClientHello hooks, which
+ * add hc->clientfp; no nginx patch of its own.
+ *
  * clientfp_request_header: in the POST_READ phase of every main request, all client-sent header lines with a
  * configured name are removed and the configured value is added (if not empty), so upstream modules forward a
  * value that the client cannot spoof.
@@ -39,6 +46,7 @@
 
 #include "clientfp_hello.h"
 #include "clientfp_ja4.h"
+#include "clientfp_ja4t.h"
 #include "clientfp_tlsfp.h"
 
 #if (NGX_HTTP_V2 && defined NGX_HTTP_V2_CLIENTFP_HOOKS)
@@ -46,6 +54,18 @@
 #include "clientfp_h2.h"
 #else
 #define NGX_HTTP_CLIENTFP_H2  0
+#endif
+
+#if (NGX_LINUX && NGX_HTTP_CLIENTFP_HELLO_HOOKS)
+#define NGX_HTTP_CLIENTFP_JA4T  1
+#ifndef TCP_SAVE_SYN
+#define TCP_SAVE_SYN   27      /* linux/tcp.h, Linux 4.2 */
+#endif
+#ifndef TCP_SAVED_SYN
+#define TCP_SAVED_SYN  28
+#endif
+#else
+#define NGX_HTTP_CLIENTFP_JA4T  0
 #endif
 
 
@@ -69,9 +89,10 @@ typedef struct {
 
 
 /*
- * Per TLS-over-TCP or QUIC connection, in that connection's pool, at hc->clientfp. While the ClientHello arrives
- * it holds the capture state; once captured is set, the results. JA4 and TLSFP are independent: either may be
- * missing while the other is present.
+ * Per TCP or QUIC connection, in that connection's pool, at hc->clientfp. For TLS (over TCP or QUIC), while the
+ * ClientHello arrives it holds the capture state; once captured is set, the results. JA4 and TLSFP are
+ * independent: either may be missing while the other is present. A TCP connection without TLS gets the context
+ * at the first use of $clientfp_ja4t; captured then stays 0.
  */
 typedef struct {
     ngx_uint_t                  captured;     /* the capture has finished, with or without a ClientHello */
@@ -87,6 +108,9 @@ typedef struct {
     ngx_int_t                   tlsfp_status; /* CLIENTFP_TLSFP_OK or an error code */
     size_t                      tlsfp_len;
     u_char                      tlsfp[CLIENTFP_TLSFP_MAX_LEN];
+
+    ngx_uint_t                  ja4t_read;    /* the saved SYN was read (the kernel gives it only once) */
+    ngx_str_t                   ja4t;         /* empty: no JA4T */
 } ngx_http_clientfp_tls_ctx_t;
 
 
@@ -117,7 +141,10 @@ static ngx_int_t ngx_http_clientfp_tlsfp_variable(ngx_http_request_t *r, ngx_htt
     uintptr_t data);
 static ngx_int_t ngx_http_clientfp_h2_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
     uintptr_t data);
+static ngx_int_t ngx_http_clientfp_ja4t_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
+    uintptr_t data);
 static ngx_int_t ngx_http_clientfp_post_read_handler(ngx_http_request_t *r);
+static ngx_int_t ngx_http_clientfp_init_module(ngx_cycle_t *cycle);
 
 
 static ngx_command_t  ngx_http_clientfp_commands[] = {
@@ -168,7 +195,7 @@ ngx_module_t  ngx_http_clientfp_module = {
     ngx_http_clientfp_commands,            /* module directives */
     NGX_HTTP_MODULE,                       /* module type */
     NULL,                                  /* init master */
-    NULL,                                  /* init module */
+    ngx_http_clientfp_init_module,         /* init module */
     NULL,                                  /* init process */
     NULL,                                  /* init thread */
     NULL,                                  /* exit thread */
@@ -215,6 +242,9 @@ static ngx_http_variable_t  ngx_http_clientfp_vars[] = {
 
     { ngx_string("clientfp_http2_overflow"), NULL, ngx_http_clientfp_h2_variable,
       NGX_HTTP_CLIENTFP_H2_OVERFLOW, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("clientfp_ja4t"), NULL, ngx_http_clientfp_ja4t_variable,
+      0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
       ngx_http_null_variable
 };
@@ -1044,6 +1074,217 @@ ngx_http_clientfp_h2_variable(ngx_http_request_t *r, ngx_http_variable_value_t *
 #else
 
     v->not_found = 1;
+
+#endif
+
+    return NGX_OK;
+}
+
+
+/* ------------------------------------------------------------------------------------------------ JA4T */
+
+/*
+ * Sets TCP_SAVE_SYN on the TCP listening sockets of the http block, or clears it with clientfp off. Runs in the
+ * master process after nginx has opened and configured the listening sockets, at start and at each reload; the
+ * option applies to the SYNs that arrive from then on.
+ */
+static ngx_int_t
+ngx_http_clientfp_init_module(ngx_cycle_t *cycle)
+{
+#if (NGX_HTTP_CLIENTFP_JA4T)
+    int                             on;
+    ngx_uint_t                      i;
+    ngx_listening_t                *ls;
+    ngx_http_clientfp_main_conf_t  *fmcf;
+
+    if (ngx_test_config) {
+        return NGX_OK;
+    }
+
+    fmcf = ngx_http_cycle_get_module_main_conf(cycle, ngx_http_clientfp_module);
+    if (fmcf == NULL) {
+        return NGX_OK;      /* no http block */
+    }
+
+    on = fmcf->enable ? 1 : 0;
+    ls = cycle->listening.elts;
+
+    for (i = 0; i < cycle->listening.nelts; i++) {
+
+        if (ls[i].handler != ngx_http_init_connection
+            || ls[i].type != SOCK_STREAM
+            || ls[i].fd == (ngx_socket_t) -1)
+        {
+            continue;
+        }
+
+        if (ls[i].sockaddr->sa_family != AF_INET
+#if (NGX_HAVE_INET6)
+            && ls[i].sockaddr->sa_family != AF_INET6
+#endif
+           )
+        {
+            continue;       /* UNIX-domain sockets have no SYN */
+        }
+
+        if (setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN, (const void *) &on, sizeof(int)) == -1) {
+            ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_socket_errno,
+                          "setsockopt(TCP_SAVE_SYN, %d) for %V failed, $clientfp_ja4t will be empty",
+                          on, &ls[i].addr_text);
+        }
+    }
+#endif
+
+    return NGX_OK;
+}
+
+
+#if (NGX_HTTP_CLIENTFP_JA4T)
+
+/* Reads the kernel's copy of the client's SYN, once, and keeps its fingerprint in ctx. */
+static void
+ngx_http_clientfp_ja4t_read(ngx_connection_t *c, ngx_http_clientfp_tls_ctx_t *ctx)
+{
+    int        rc;
+    u_char     buf[512], *syn, *big, out[CLIENTFP_JA4T_MAX_LEN];
+    size_t     n;
+    socklen_t  len;
+
+    ctx->ja4t_read = 1;
+
+    if (c->type != SOCK_STREAM || c->fd == (ngx_socket_t) -1) {
+        return;
+    }
+
+    big = NULL;
+    syn = buf;
+    len = sizeof(buf);
+
+    if (getsockopt(c->fd, IPPROTO_TCP, TCP_SAVED_SYN, syn, &len) == -1) {
+
+        if (ngx_socket_errno != NGX_EINVAL || len <= sizeof(buf)) {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, ngx_socket_errno,
+                           "clientfp: getsockopt(TCP_SAVED_SYN) failed");
+            return;
+        }
+
+        /* More than 512 bytes of headers (IPv6 extension headers): the kernel keeps the copy and gives its size. */
+
+        big = ngx_alloc(len, c->log);
+        if (big == NULL) {
+            return;
+        }
+
+        syn = big;
+
+        if (getsockopt(c->fd, IPPROTO_TCP, TCP_SAVED_SYN, syn, &len) == -1) {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, ngx_socket_errno,
+                           "clientfp: getsockopt(TCP_SAVED_SYN) failed");
+            ngx_free(big);
+            return;
+        }
+    }
+
+    if (len == 0) {
+        /* SYN cookies, accepted before TCP_SAVE_SYN was set, or clientfp was off at that time */
+        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, c->log, 0, "clientfp: no saved SYN");
+        goto done;
+    }
+
+    rc = clientfp_ja4t_from_syn(syn, len, out, &n);
+
+    if (rc != CLIENTFP_JA4T_OK) {
+        ngx_log_error(NGX_LOG_INFO, c->log, 0, "clientfp: no TCP header in the saved SYN (%uz bytes)",
+                      (size_t) len);
+        goto done;
+    }
+
+    ctx->ja4t.data = ngx_pnalloc(c->pool, n);
+
+    if (ctx->ja4t.data != NULL) {
+        ngx_memcpy(ctx->ja4t.data, out, n);
+        ctx->ja4t.len = n;
+    }
+
+done:
+
+    if (big != NULL) {
+        ngx_free(big);
+    }
+}
+
+#endif
+
+
+static ngx_int_t
+ngx_http_clientfp_ja4t_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
+{
+#if (NGX_HTTP_CLIENTFP_JA4T)
+    ngx_connection_t               *c;
+    ngx_http_connection_t          *hc;
+    ngx_http_clientfp_tls_ctx_t    *ctx;
+    ngx_http_clientfp_main_conf_t  *fmcf;
+#endif
+
+    v->not_found = 1;
+
+#if (NGX_HTTP_CLIENTFP_JA4T)
+
+    fmcf = ngx_http_get_module_main_conf(r, ngx_http_clientfp_module);
+
+    if (!fmcf->enable) {
+        return NGX_OK;
+    }
+
+    c = r->connection;
+
+#if (NGX_HTTP_V3)
+    if (c->quic) {
+        return NGX_OK;      /* not TCP */
+    }
+#endif
+
+#if (NGX_HTTP_V2)
+    if (r->stream) {
+        c = r->stream->connection->connection;      /* the TCP connection, not the stream's */
+    }
+#endif
+
+    hc = r->http_connection;
+
+    if (hc == NULL) {
+        return NGX_OK;
+    }
+
+    ctx = hc->clientfp;
+
+    if (ctx == NULL) {
+        /* TCP without TLS: no ClientHello capture made the context */
+        ctx = ngx_pcalloc(c->pool, sizeof(ngx_http_clientfp_tls_ctx_t));
+        if (ctx == NULL) {
+            return NGX_ERROR;
+        }
+
+        ctx->pool = c->pool;
+        ctx->status = CLIENTFP_EMALFORMED;
+        ctx->tlsfp_status = CLIENTFP_TLSFP_EMALFORMED;
+
+        hc->clientfp = ctx;
+    }
+
+    if (!ctx->ja4t_read) {
+        ngx_http_clientfp_ja4t_read(c, ctx);
+    }
+
+    if (ctx->ja4t.len == 0) {
+        return NGX_OK;
+    }
+
+    v->data = ctx->ja4t.data;
+    v->len = ctx->ja4t.len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
 
 #endif
 
