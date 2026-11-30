@@ -52,4 +52,4 @@ Every engineering decision, automatic or human (workflow rule h2), gets one file
 | 046 | [A second release on the same day](decision_046.md) | human |
 | 047 | [The docs write `<version>` in package file names](decision_047.md) | human |
 | 048 | [The tests use the package with the highest version](decision_048.md) | human |
-| 049 | [JA4T is described in our own words, with its license status](decision_049.md) | automatic |
+| 049 | [JA4T is described in our own words, with its license status](decision_049.md) | human |
