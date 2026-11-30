@@ -15,7 +15,9 @@ servers give no cookie, so each SYN asks for one.
 
 from __future__ import annotations
 
+import errno
 import json
+import select
 import socket
 import ssl
 import sys
@@ -36,11 +38,23 @@ def client(maxseg: int, rcvbuf: int) -> socket.socket:
 
 
 def connect(s: socket.socket, addr: tuple[str, int], fastopen: bool, data: bytes) -> bool:
-    """Connects; with fastopen, sends data with the SYN's connection. True if data was sent."""
-    if fastopen:
+    """Connects; with fastopen, the SYN asks for a TCP Fast Open cookie. True if data was sent."""
+    if not fastopen:
+        s.connect(addr)
+        return False
+    try:
         s.sendto(data, socket.MSG_FASTOPEN, addr)
         return True
-    s.connect(addr)
+    except BlockingIOError as e:
+        # A socket with a timeout is non-blocking: without a cookie, the kernel sends the SYN (with the cookie
+        # request) and returns EINPROGRESS without the data. Wait for the handshake as for a non-blocking connect.
+        if e.errno != errno.EINPROGRESS:
+            raise
+    if not select.select([], [s], [], 60)[1]:
+        raise TimeoutError("TCP Fast Open connect timed out")
+    err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    if err:
+        raise OSError(err, "TCP Fast Open connect failed")
     return False
 
 
