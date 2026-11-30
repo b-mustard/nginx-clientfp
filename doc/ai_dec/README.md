@@ -55,3 +55,4 @@ Every engineering decision, automatic or human (workflow rule h2), gets one file
 | 049 | [JA4T is described in our own words, with its license status](decision_049.md) | human |
 | 050 | [FoxIO's patent claim does not stop JA4T](decision_050.md) | human |
 | 051 | [JA4T in the module](decision_051.md) | human |
+| 052 | [The nDPI TCP fingerprint draft is imported, with notes](decision_052.md) | automatic |
