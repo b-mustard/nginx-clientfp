@@ -109,13 +109,16 @@ def ctest_image(require_docker: None) -> str:
 
 @pytest.fixture(scope="session", params=list(VARIANTS))
 def drivers(request: pytest.FixtureRequest, ctest_image: str) -> Drivers:
-    """Build the drivers of one variant once; rebuild only when sources change."""
+    """Build the drivers of one variant once; rebuild only when the sources, the flags or the image change."""
     variant: str = request.param
     out = OUT / variant
     out.mkdir(parents=True, exist_ok=True)
     srcs = sorted([*SRC.glob("clientfp_*.[ch]"), *(REPO / "tests" / "c").glob("*.[ch]")])
     cflags = VARIANTS[variant].cflags
-    digest = hashlib.sha256(b"".join(p.read_bytes() for p in srcs) + " ".join(cflags).encode()).hexdigest()
+    image_id = subprocess.run(["docker", "image", "inspect", "-f", "{{.Id}}", ctest_image],
+                              check=True, capture_output=True, text=True).stdout.strip()
+    digest = hashlib.sha256(b"".join(p.read_bytes() for p in srcs) + " ".join(cflags).encode()
+                            + image_id.encode()).hexdigest()
     stamp = out / "drivers.sha256"
     if not stamp.exists() or stamp.read_text() != digest:
         for d, srcs_d in DRIVERS.items():
