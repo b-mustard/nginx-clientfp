@@ -15,7 +15,10 @@ TLSFP core releases every buffer it allocates).
   the fields emptied by spec §9), with no cap on list sizes;
 - ClientHello capture (decision 030): TLS records split every way, every prefix, hostile record streams and shuffled,
   overlapping QUIC CRYPTO fragments give the reference's result, and the bytes still needed are a true lower bound;
-- SHA-256: hashlib's digest for every length around the block boundaries, fed in pieces of every size.
+- SHA-256: hashlib's digest for every length around the block boundaries, fed in pieces of every size;
+- JA4T (decision 051): every option kind with every length byte, random option lists with EOL, NOP, unknown kinds
+  and broken lengths, and random IPv4 / IPv6 SYNs with extension headers, cut and corrupted, give the reference's
+  fingerprint, or no fingerprint where the reference finds no TCP header.
 """
 
 from __future__ import annotations
@@ -31,10 +34,12 @@ import pytest
 
 from clientfp.fp import hello as ref_hello
 from clientfp.fp import ja4 as ref_ja4
+from clientfp.fp import ja4t as ref_ja4t
 from clientfp.fp import tlsfp as ref_tlsfp
 from clientfp.fp.tls import Extension, encode_client_hello, parse_client_hello
 
 from .conftest import REPO, VALGRIND
+from .unit.test_fp_ja4t import LOOPBACK_V4, LOOPBACK_V6
 
 pytestmark = [pytest.mark.docker]
 
@@ -60,6 +65,7 @@ DRIVERS: dict[str, tuple[str, ...]] = {
     "tlsfp": ("clientfp_tlsfp.c", "clientfp_sha256.c"),
     "hello": ("clientfp_hello.c",),
     "sha256": ("clientfp_sha256.c",),
+    "ja4t": ("clientfp_ja4t.c",),
 }
 
 
@@ -661,3 +667,98 @@ def test_sha256(drivers: Drivers) -> None:
             want.append(hashlib.sha256(data).hexdigest())
     out = drivers.run("sha256", "".join(f"{x}\n" for x in lines)).splitlines()
     assert out == want
+
+
+# ------------------------------------------------------------------------------------------------- JA4T
+
+def run_ja4t(drivers: Drivers, cases: list[str]) -> list[tuple[int, str]]:
+    out = drivers.run("ja4t", "".join(c + "\n" for c in cases)).splitlines()
+    assert len(out) == len(cases)
+    res = []
+    for line in out:
+        status, fp = line.split("\t")
+        res.append((int(status), fp))
+    return res
+
+
+def _ja4t_options(rng: random.Random) -> bytes:
+    """Up to 40 option bytes: common options, EOL and NOP, unknown kinds, wrong and broken lengths, random bytes."""
+    out = b""
+    while len(out) < 40 and rng.random() < 0.85:
+        r = rng.random()
+        if r < 0.2:
+            out += bytes([rng.choice((0, 1))])
+        elif r < 0.35:
+            out += bytes([2, 4]) + rng.randbytes(2)
+        elif r < 0.45:
+            out += bytes([3, 3, rng.randrange(256)])
+        elif r < 0.5:
+            out += bytes([4, 2])
+        elif r < 0.55:
+            out += bytes([8, 10]) + rng.randbytes(8)
+        elif r < 0.75:
+            length = rng.randrange(12)
+            out += bytes([rng.randrange(256), length]) + rng.randbytes(max(length - 2, 0))
+        else:
+            out += rng.randbytes(rng.randrange(1, 4))
+    return out[:40]
+
+
+def test_ja4t_differential_options(drivers: Drivers) -> None:
+    rng = random.Random(51)
+    cases = [(64240, bytes([kind, length]) + bytes.fromhex("020405b40303"))
+             for kind in (0, 1, 2, 3, 4, 8, 30, 254, 255) for length in range(256)]
+    cases += [(rng.choice((0, 1024, 64240, 65535, rng.randrange(65536))), _ja4t_options(rng)) for _ in range(3000)]
+    got = run_ja4t(drivers, [f"t {w} {o.hex()}" for w, o in cases])
+    for (w, o), (status, fp) in zip(cases, got):
+        assert (status, fp) == (0, ref_ja4t.from_tcp(w, o)), f"{w} {o.hex()}"
+    assert run_ja4t(drivers, [f"t 1 {bytes(41).hex()}"]) == [(2, "")]
+
+
+def _ja4t_syn(rng: random.Random) -> bytes:
+    """A SYN as TCP_SAVED_SYN could return it: IPv4 (with options) or IPv6 (with extension headers), then TCP."""
+    opts = _ja4t_options(rng)
+    opts += bytes(-len(opts) % 4)                       # padded with EOL, as stacks do
+    doff = 5 + len(opts) // 4 if rng.random() < 0.9 else rng.randrange(16)
+    tcp = (rng.randbytes(12) + bytes([doff << 4, 0x02]) + rng.randrange(65536).to_bytes(2, "big") + rng.randbytes(4)
+           + opts)
+    if rng.random() < 0.5:
+        ihl = 5 if rng.random() < 0.7 else rng.randrange(16)
+        ip_options = rng.randbytes(4 * max(ihl - 5, 0))
+        return bytes([0x40 | ihl]) + rng.randbytes(8) + b"\x06" + rng.randbytes(10) + ip_options + tcp
+    kinds = [rng.choice((0, 43, 60, 44, 51, 135, 139, 140, 253, 254, 17, 50, 59)) for _ in range(rng.randrange(4))]
+    exts = b""
+    for i, kind in enumerate(kinds):
+        nxt = kinds[i + 1] if i + 1 < len(kinds) else 6
+        if kind == 44:
+            exts += bytes([nxt]) + rng.randbytes(7)
+        elif kind == 51:
+            n = rng.randrange(4)
+            exts += bytes([nxt, n]) + rng.randbytes((n + 2) * 4 - 2)
+        else:
+            n = rng.randrange(3)
+            exts += bytes([nxt, n]) + rng.randbytes((n + 1) * 8 - 2)
+    first = kinds[0] if kinds else 6
+    return b"\x60" + rng.randbytes(5) + bytes([first]) + rng.randbytes(33) + exts + tcp
+
+
+def test_ja4t_differential_syn(drivers: Drivers) -> None:
+    rng = random.Random(52)
+    syns = [LOOPBACK_V4, LOOPBACK_V6, b""]
+    for _ in range(2000):
+        syn = _ja4t_syn(rng)
+        cut = syn[:rng.randrange(len(syn) + 1)]
+        bad = bytearray(syn)
+        bad[rng.randrange(len(bad))] = rng.randrange(256)
+        syns += [syn, cut, bytes(bad)]
+    got = run_ja4t(drivers, [f"s {s.hex()}" for s in syns])
+    accepted = 0
+    for syn, (status, fp) in zip(syns, got):
+        want = ref_ja4t.from_syn(syn)
+        if want is None:
+            assert (status, fp) == (1, ""), f"C found a TCP header that the reference does not: {syn.hex()}"
+            continue
+        accepted += 1
+        assert (status, fp) == (0, want), syn.hex()
+    assert got[:2] == [(0, "65495_2-4-8-1-3_65495_7"), (0, "65476_2-4-8-1-3_65476_7")]
+    assert accepted > len(syns) // 3

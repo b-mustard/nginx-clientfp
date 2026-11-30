@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026 nginx-clientfp contributors
 
-"""libFuzzer runs of the module's C cores (t3): tests/fuzz/fuzz_{ja4,h2,tlsfp,hello}.c with ASan + UBSan, seeded with
-every recorded ClientHello (as a message, as TLS records, as QUIC CRYPTO fragments) and a few HTTP/2 event streams.
+"""libFuzzer runs of the module's C cores (t3): tests/fuzz/fuzz_{ja4,h2,tlsfp,hello,ja4t}.c with ASan + UBSan, seeded
+with every recorded ClientHello (as a message, as TLS records, as QUIC CRYPTO fragments), a few HTTP/2 event streams,
+and saved SYNs and TCP option lists (JA4T).
 `--fuzz-seconds` per target (default 60).
 
 Any crash, sanitizer report, leak or timeout fails the test; the reproducer is kept in build/fuzz/<target>/.
@@ -50,7 +51,18 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "h2": ("clientfp_h2.c",),
     "tlsfp": ("clientfp_tlsfp.c", "clientfp_sha256.c"),
     "hello": ("clientfp_hello.c", "clientfp_ja4.c", "clientfp_tlsfp.c", "clientfp_sha256.c"),
+    "ja4t": ("clientfp_ja4t.c",),
 }
+
+
+def _seed_ja4t(corpus: Path) -> None:
+    # even first byte: a saved SYN; odd: window (2 bytes) and option bytes (tests/fuzz/fuzz_ja4t.c)
+    from .unit.test_fp_ja4t import APPLE, LINUX, LOOPBACK_V4, LOOPBACK_V6, WINDOWS
+
+    for i, syn in enumerate((LOOPBACK_V4, LOOPBACK_V6)):
+        (corpus / f"syn{i}").write_bytes(b"\x00" + syn)
+    for i, opts in enumerate((LINUX, WINDOWS, APPLE, bytes.fromhex("020405b4" "0101080a"))):
+        (corpus / f"tcp{i}").write_bytes(b"\x01\xfa\xf0" + opts)
 
 
 def _seed_h2(corpus: Path) -> None:
@@ -67,7 +79,7 @@ def test_fuzz(ctest_image: str, target: str, request: pytest.FixtureRequest) -> 
     if work.exists():
         shutil.rmtree(work)
     corpus.mkdir(parents=True)
-    {"h2": _seed_h2, "hello": _seed_hello}.get(target, _seed_ja4)(corpus)
+    {"h2": _seed_h2, "hello": _seed_hello, "ja4t": _seed_ja4t}.get(target, _seed_ja4)(corpus)
     rel = work.relative_to(REPO)
     script = (
         f"set -e; clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all "
