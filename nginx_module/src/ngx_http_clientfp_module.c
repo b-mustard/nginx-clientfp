@@ -2,7 +2,8 @@
  * SPDX-License-Identifier: BSD-2-Clause
  * Copyright (c) 2026 nginx-clientfp contributors
  *
- * ngx_http_clientfp_module: JA4, nDPI TLSFP, HTTP/2 (Akamai) and JA4T (TCP) client fingerprints for nginx.
+ * ngx_http_clientfp_module: JA4, nDPI TLSFP, HTTP/2 (Akamai), JA4T and nDPI TCPFP (TCP) client fingerprints for
+ * nginx.
  *
  * Directives
  *   clientfp on | off;                        http        default on
@@ -14,6 +15,7 @@
  *   $clientfp_tlsfp $clientfp_tlsfp_registry
  *   $clientfp_http2 $clientfp_http2_hash $clientfp_http2_overflow
  *   $clientfp_ja4t
+ *   $clientfp_tcpfp $clientfp_tcpfp_raw $clientfp_tcpfp_mss $clientfp_tcpfp_fastopen
  *
  * ClientHello capture (decision 030), independent of the TLS library: the patched nginx calls
  * ngx_http_clientfp_tls_hello() before the TLS handshake of a TCP connection starts (the module peeks at the
@@ -28,11 +30,12 @@
  * HTTP/2: the patched ngx_http_v2.c calls the ngx_http_clientfp_h2_*() hooks below
  * (patches/nginx/<line>/); without the patch the module builds with JA4 only.
  *
- * JA4T (doc/ja4t.md, decision 051): at start and at each reload, ngx_http_clientfp_init_module() sets TCP_SAVE_SYN
- * on the TCP listening sockets of the http block (clears it with clientfp off), so the kernel keeps a copy of each
- * client's SYN. The first use of $clientfp_ja4t on a connection reads the copy (TCP_SAVED_SYN, which frees it) and
- * keeps the fingerprint (clientfp_ja4t.c) at hc->clientfp. Linux only, and only with the ClientHello hooks, which
- * add hc->clientfp; no nginx patch of its own.
+ * JA4T and TCPFP (doc/ja4t.md, doc/tcpfp_sig.md, decisions 051, 053): at start and at each reload,
+ * ngx_http_clientfp_init_module() sets TCP_SAVE_SYN on the TCP listening sockets of the http block (clears it with
+ * clientfp off), so the kernel keeps a copy of each client's SYN. The first use of a JA4T or TCPFP variable on a
+ * connection reads the copy (TCP_SAVED_SYN, which frees it) and keeps both fingerprints (clientfp_ja4t.c,
+ * clientfp_tcpfp.c) at hc->clientfp. Linux only, and only with the ClientHello hooks, which add hc->clientfp; no
+ * nginx patch of their own.
  *
  * clientfp_request_header: in the POST_READ phase of every main request, all client-sent header lines with a
  * configured name are removed and the configured value is added (if not empty), so upstream modules forward a
@@ -47,6 +50,7 @@
 #include "clientfp_hello.h"
 #include "clientfp_ja4.h"
 #include "clientfp_ja4t.h"
+#include "clientfp_tcpfp.h"
 #include "clientfp_tlsfp.h"
 
 #if (NGX_HTTP_V2 && defined NGX_HTTP_V2_CLIENTFP_HOOKS)
@@ -57,7 +61,7 @@
 #endif
 
 #if (NGX_LINUX && NGX_HTTP_CLIENTFP_HELLO_HOOKS)
-#define NGX_HTTP_CLIENTFP_JA4T  1
+#define NGX_HTTP_CLIENTFP_SYN  1
 #ifndef TCP_SAVE_SYN
 #define TCP_SAVE_SYN   27      /* linux/tcp.h, Linux 4.2 */
 #endif
@@ -65,7 +69,7 @@
 #define TCP_SAVED_SYN  28
 #endif
 #else
-#define NGX_HTTP_CLIENTFP_JA4T  0
+#define NGX_HTTP_CLIENTFP_SYN  0
 #endif
 
 
@@ -92,7 +96,7 @@ typedef struct {
  * Per TCP or QUIC connection, in that connection's pool, at hc->clientfp. For TLS (over TCP or QUIC), while the
  * ClientHello arrives it holds the capture state; once captured is set, the results. JA4 and TLSFP are
  * independent: either may be missing while the other is present. A TCP connection without TLS gets the context
- * at the first use of $clientfp_ja4t; captured then stays 0.
+ * at the first use of a JA4T or TCPFP variable; captured then stays 0.
  */
 typedef struct {
     ngx_uint_t                  captured;     /* the capture has finished, with or without a ClientHello */
@@ -109,8 +113,9 @@ typedef struct {
     size_t                      tlsfp_len;
     u_char                      tlsfp[CLIENTFP_TLSFP_MAX_LEN];
 
-    ngx_uint_t                  ja4t_read;    /* the saved SYN was read (the kernel gives it only once) */
+    ngx_uint_t                  syn_read;     /* the saved SYN was read (the kernel gives it only once) */
     ngx_str_t                   ja4t;         /* empty: no JA4T */
+    ngx_str_t                   tcpfp[4];     /* by NGX_HTTP_CLIENTFP_TCPFP_*; [0] empty: no TCPFP */
 } ngx_http_clientfp_tls_ctx_t;
 
 
@@ -142,6 +147,8 @@ static ngx_int_t ngx_http_clientfp_tlsfp_variable(ngx_http_request_t *r, ngx_htt
 static ngx_int_t ngx_http_clientfp_h2_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
     uintptr_t data);
 static ngx_int_t ngx_http_clientfp_ja4t_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
+    uintptr_t data);
+static ngx_int_t ngx_http_clientfp_tcpfp_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v,
     uintptr_t data);
 static ngx_int_t ngx_http_clientfp_post_read_handler(ngx_http_request_t *r);
 static ngx_int_t ngx_http_clientfp_init_module(ngx_cycle_t *cycle);
@@ -214,6 +221,12 @@ ngx_module_t  ngx_http_clientfp_module = {
 #define NGX_HTTP_CLIENTFP_TLSFP_REGISTRY  1
 
 
+#define NGX_HTTP_CLIENTFP_TCPFP_TEXT      0
+#define NGX_HTTP_CLIENTFP_TCPFP_RAW       1
+#define NGX_HTTP_CLIENTFP_TCPFP_MSS       2
+#define NGX_HTTP_CLIENTFP_TCPFP_FASTOPEN  3
+
+
 static ngx_http_variable_t  ngx_http_clientfp_vars[] = {
 
     { ngx_string("clientfp_ja4"), NULL, ngx_http_clientfp_ja4_variable,
@@ -245,6 +258,18 @@ static ngx_http_variable_t  ngx_http_clientfp_vars[] = {
 
     { ngx_string("clientfp_ja4t"), NULL, ngx_http_clientfp_ja4t_variable,
       0, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("clientfp_tcpfp"), NULL, ngx_http_clientfp_tcpfp_variable,
+      NGX_HTTP_CLIENTFP_TCPFP_TEXT, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("clientfp_tcpfp_raw"), NULL, ngx_http_clientfp_tcpfp_variable,
+      NGX_HTTP_CLIENTFP_TCPFP_RAW, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("clientfp_tcpfp_mss"), NULL, ngx_http_clientfp_tcpfp_variable,
+      NGX_HTTP_CLIENTFP_TCPFP_MSS, NGX_HTTP_VAR_NOCACHEABLE, 0 },
+
+    { ngx_string("clientfp_tcpfp_fastopen"), NULL, ngx_http_clientfp_tcpfp_variable,
+      NGX_HTTP_CLIENTFP_TCPFP_FASTOPEN, NGX_HTTP_VAR_NOCACHEABLE, 0 },
 
       ngx_http_null_variable
 };
@@ -1081,7 +1106,7 @@ ngx_http_clientfp_h2_variable(ngx_http_request_t *r, ngx_http_variable_value_t *
 }
 
 
-/* ------------------------------------------------------------------------------------------------ JA4T */
+/* ------------------------------------------------------------------------------------------ JA4T, TCPFP */
 
 /*
  * Sets TCP_SAVE_SYN on the TCP listening sockets of the http block, or clears it with clientfp off. Runs in the
@@ -1091,7 +1116,7 @@ ngx_http_clientfp_h2_variable(ngx_http_request_t *r, ngx_http_variable_value_t *
 static ngx_int_t
 ngx_http_clientfp_init_module(ngx_cycle_t *cycle)
 {
-#if (NGX_HTTP_CLIENTFP_JA4T)
+#if (NGX_HTTP_CLIENTFP_SYN)
     int                             on;
     ngx_uint_t                      i;
     ngx_listening_t                *ls;
@@ -1129,7 +1154,7 @@ ngx_http_clientfp_init_module(ngx_cycle_t *cycle)
 
         if (setsockopt(ls[i].fd, IPPROTO_TCP, TCP_SAVE_SYN, (const void *) &on, sizeof(int)) == -1) {
             ngx_log_error(NGX_LOG_WARN, cycle->log, ngx_socket_errno,
-                          "setsockopt(TCP_SAVE_SYN, %d) for %V failed, $clientfp_ja4t will be empty",
+                          "setsockopt(TCP_SAVE_SYN, %d) for %V failed, JA4T and TCPFP will be empty",
                           on, &ls[i].addr_text);
         }
     }
@@ -1139,18 +1164,48 @@ ngx_http_clientfp_init_module(ngx_cycle_t *cycle)
 }
 
 
-#if (NGX_HTTP_CLIENTFP_JA4T)
+#if (NGX_HTTP_CLIENTFP_SYN)
 
-/* Reads the kernel's copy of the client's SYN, once, and keeps its fingerprint in ctx. */
+/* Keeps the TCPFP strings of fp in ctx->tcpfp: the fingerprint, R (may be empty), the MSS and the TFO state. */
 static void
-ngx_http_clientfp_ja4t_read(ngx_connection_t *c, ngx_http_clientfp_tls_ctx_t *ctx)
+ngx_http_clientfp_tcpfp_keep(ngx_connection_t *c, ngx_http_clientfp_tls_ctx_t *ctx, clientfp_tcpfp_t *fp)
 {
-    int        rc;
-    u_char     buf[512], *syn, *big, out[CLIENTFP_JA4T_MAX_LEN];
-    size_t     n;
-    socklen_t  len;
+    u_char  *p;
 
-    ctx->ja4t_read = 1;
+    p = ngx_pnalloc(c->pool, fp->len + fp->raw_len + NGX_INT_T_LEN + 1);
+    if (p == NULL) {
+        return;
+    }
+
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_TEXT].data = p;
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_TEXT].len = fp->len;
+    p = ngx_cpymem(p, fp->fingerprint, fp->len);
+
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_RAW].data = p;
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_RAW].len = fp->raw_len;
+    p = ngx_cpymem(p, fp->raw, fp->raw_len);
+
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_MSS].data = p;
+    p = ngx_sprintf(p, "%ui", (ngx_uint_t) fp->mss);
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_MSS].len = p - ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_MSS].data;
+
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_FASTOPEN].data = p;
+    ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_FASTOPEN].len = 1;
+    *p = (u_char) ('0' + fp->fastopen);
+}
+
+
+/* Reads the kernel's copy of the client's SYN, once, and keeps its JA4T and TCPFP in ctx. */
+static void
+ngx_http_clientfp_syn_read(ngx_connection_t *c, ngx_http_clientfp_tls_ctx_t *ctx)
+{
+    int               rc;
+    u_char            buf[512], *syn, *big, out[CLIENTFP_JA4T_MAX_LEN];
+    size_t            n;
+    socklen_t         len;
+    clientfp_tcpfp_t  fp;
+
+    ctx->syn_read = 1;
 
     if (c->type != SOCK_STREAM || c->fd == (ngx_socket_t) -1) {
         return;
@@ -1206,6 +1261,16 @@ ngx_http_clientfp_ja4t_read(ngx_connection_t *c, ngx_http_clientfp_tls_ctx_t *ct
         ctx->ja4t.len = n;
     }
 
+    rc = clientfp_tcpfp_from_syn(syn, len, &fp);
+
+    if (rc != CLIENTFP_TCPFP_OK) {
+        /* the kernel saves only a SYN without ACK, so this does not happen */
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, c->log, 0, "clientfp: no TCPFP for the saved SYN (%d)", rc);
+        goto done;
+    }
+
+    ngx_http_clientfp_tcpfp_keep(c, ctx, &fp);
+
 done:
 
     if (big != NULL) {
@@ -1213,22 +1278,20 @@ done:
     }
 }
 
-#endif
 
-
+/*
+ * The context that holds the results of the client's SYN, which the first call on a connection reads; *ctxp is NULL
+ * with clientfp off and for HTTP/3. NGX_ERROR if the context cannot be allocated.
+ */
 static ngx_int_t
-ngx_http_clientfp_ja4t_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
+ngx_http_clientfp_syn_get(ngx_http_request_t *r, ngx_http_clientfp_tls_ctx_t **ctxp)
 {
-#if (NGX_HTTP_CLIENTFP_JA4T)
     ngx_connection_t               *c;
     ngx_http_connection_t          *hc;
     ngx_http_clientfp_tls_ctx_t    *ctx;
     ngx_http_clientfp_main_conf_t  *fmcf;
-#endif
 
-    v->not_found = 1;
-
-#if (NGX_HTTP_CLIENTFP_JA4T)
+    *ctxp = NULL;
 
     fmcf = ngx_http_get_module_main_conf(r, ngx_http_clientfp_module);
 
@@ -1272,16 +1335,70 @@ ngx_http_clientfp_ja4t_variable(ngx_http_request_t *r, ngx_http_variable_value_t
         hc->clientfp = ctx;
     }
 
-    if (!ctx->ja4t_read) {
-        ngx_http_clientfp_ja4t_read(c, ctx);
+    if (!ctx->syn_read) {
+        ngx_http_clientfp_syn_read(c, ctx);
     }
 
-    if (ctx->ja4t.len == 0) {
+    *ctxp = ctx;
+
+    return NGX_OK;
+}
+
+#endif
+
+
+static ngx_int_t
+ngx_http_clientfp_ja4t_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
+{
+#if (NGX_HTTP_CLIENTFP_SYN)
+    ngx_http_clientfp_tls_ctx_t  *ctx;
+#endif
+
+    v->not_found = 1;
+
+#if (NGX_HTTP_CLIENTFP_SYN)
+
+    if (ngx_http_clientfp_syn_get(r, &ctx) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ctx == NULL || ctx->ja4t.len == 0) {
         return NGX_OK;
     }
 
     v->data = ctx->ja4t.data;
     v->len = ctx->ja4t.len;
+    v->valid = 1;
+    v->no_cacheable = 0;
+    v->not_found = 0;
+
+#endif
+
+    return NGX_OK;
+}
+
+
+static ngx_int_t
+ngx_http_clientfp_tcpfp_variable(ngx_http_request_t *r, ngx_http_variable_value_t *v, uintptr_t data)
+{
+#if (NGX_HTTP_CLIENTFP_SYN)
+    ngx_http_clientfp_tls_ctx_t  *ctx;
+#endif
+
+    v->not_found = 1;
+
+#if (NGX_HTTP_CLIENTFP_SYN)
+
+    if (ngx_http_clientfp_syn_get(r, &ctx) != NGX_OK) {
+        return NGX_ERROR;
+    }
+
+    if (ctx == NULL || ctx->tcpfp[NGX_HTTP_CLIENTFP_TCPFP_TEXT].len == 0 || ctx->tcpfp[data].len == 0) {
+        return NGX_OK;      /* no TCPFP, or R is empty */
+    }
+
+    v->data = ctx->tcpfp[data].data;
+    v->len = ctx->tcpfp[data].len;
     v->valid = 1;
     v->no_cacheable = 0;
     v->not_found = 0;
