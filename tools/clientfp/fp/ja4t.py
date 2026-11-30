@@ -19,23 +19,19 @@ Rules:
   that kind is the last one listed.
 * c: the MSS from the last option of kind 2 with length 4, at least two digits (`05`); `00` without one.
 * d: the shift count from the last option of kind 3 with length 3, as sent (`0` for 0); `00` without one.
-* The saved SYN starts at the network header: IPv4 (IHL), or IPv6 and its extension headers up to the TCP header.
-  Anything else, or a header that does not fit in the buffer, gives no fingerprint.
+* The saved SYN starts at the network header: IPv4 (IHL), or IPv6 and its extension headers up to the TCP header
+  (syn.py, shared with TCPFP). Anything else, or a header that does not fit in the buffer, gives no fingerprint.
 """
 
 from __future__ import annotations
 
 import sys
 
+from .syn import parse
+
 EOL, NOP, MSS, WSCALE = 0, 1, 2, 3
-TCP = 6
 MAX_OPTIONS = 40                     # a TCP header has at most 40 bytes of options
 MAX_LEN = 176                        # longest fingerprint: see clientfp_ja4t.h
-
-# IPv6 extension headers whose length field counts 8-octet units after the first 8 (RFC 8200 section 4)
-IPV6_EXT_8 = frozenset({0, 43, 60, 135, 139, 140, 253, 254})
-IPV6_FRAGMENT = 44                   # always 8 octets
-IPV6_AH = 51                         # length field counts 4-octet units, minus 2 (RFC 4302)
 
 
 def from_tcp(window: int, options: bytes) -> str:
@@ -70,48 +66,16 @@ def from_tcp(window: int, options: bytes) -> str:
 
 def tcp_header(syn: bytes) -> bytes | None:
     """The TCP header of a saved SYN (network header first), or None if it cannot be found."""
-    if not syn:
-        return None
-    version = syn[0] >> 4
-    if version == 4:
-        off = (syn[0] & 0x0F) * 4
-        if off < 20 or len(syn) < off or syn[9] != TCP:
-            return None
-    elif version == 6:
-        if len(syn) < 40:
-            return None
-        nxt, off = syn[6], 40
-        while nxt != TCP:
-            if len(syn) - off < 2:
-                return None
-            if nxt in IPV6_EXT_8:
-                size = (syn[off + 1] + 1) * 8
-            elif nxt == IPV6_FRAGMENT:
-                size = 8
-            elif nxt == IPV6_AH:
-                size = (syn[off + 1] + 2) * 4
-            else:
-                return None
-            if size > len(syn) - off:
-                return None
-            nxt, off = syn[off], off + size
-    else:
-        return None
-    tcp = syn[off:]
-    if len(tcp) < 20:
-        return None
-    doff = (tcp[12] >> 4) * 4
-    if doff < 20 or doff > len(tcp):
-        return None
-    return tcp[:doff]
+    parsed = parse(syn)
+    return parsed.tcp if parsed is not None else None
 
 
 def from_syn(syn: bytes) -> str | None:
     """The fingerprint of a SYN as TCP_SAVED_SYN returns it, or None."""
-    tcp = tcp_header(syn)
-    if tcp is None:
+    parsed = parse(syn)
+    if parsed is None:
         return None
-    return from_tcp(int.from_bytes(tcp[14:16], "big"), tcp[20:])
+    return from_tcp(parsed.window, parsed.options)
 
 
 def main(argv: list[str]) -> int:
