@@ -22,3 +22,5 @@ each file of a release.
 - Before a release, all 8 packages are built again from the commit, and the package tests run for each target.
 
 Note: decision 046 gives a second release on the same day the tag `<date>-2`.
+
+Note: decision 054 adds the ASan and valgrind runs and the C core and fuzz tests to the tests before a release.

@@ -57,3 +57,4 @@ Every engineering decision, automatic or human (workflow rule h2), gets one file
 | 051 | [JA4T in the module](decision_051.md) | human |
 | 052 | [The nDPI TCP fingerprint draft is imported, with notes](decision_052.md) | automatic |
 | 053 | [TCPFP in the module](decision_053.md) | human |
+| 054 | [Tests on ubuntu-26.04 for each commit, on every target before a release](decision_054.md) | human |
