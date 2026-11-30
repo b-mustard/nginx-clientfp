@@ -3,7 +3,7 @@
 
 """JA4T end to end (decision 051), with SYNs from real TCP stacks:
 
-- Inside the server's container, ja4t_client.py first connects to a listener of its own with TCP_SAVE_SYN: the
+- Inside the server's container, syn_client.py first connects to a listener of its own with TCP_SAVE_SYN: the
   saved SYN and the reference implementation give the JA4T that the socket options make. Then it connects to nginx
   with the same options. nginx must report the same value, over cleartext HTTP/1.1 and over TLS, for each request
   of a keep-alive connection (the kernel gives the saved SYN only once). TCP_MAXSEG and SO_RCVBUF change the window,
@@ -33,20 +33,27 @@ from .conftest import Nginx, custom_nginx, nginx_conf
 
 pytestmark = [pytest.mark.nginx, pytest.mark.docker]
 
-HELPER = Path(__file__).with_name("ja4t_client.py")
+HELPER = Path(__file__).with_name("syn_client.py")
 SHAPE = re.compile(r"^\d{1,5}_(00|\d{1,3}(-\d{1,3})*)_\d{2,5}_\d{1,3}$")
+
+
+def run_client(n: Nginx, port: int, tls: bool, requests: int = 1, maxseg: int = 0, rcvbuf: int = 0,
+               fastopen: bool = False) -> tuple[bytes, list[dict[str, str]]]:
+    """(the SYN that these socket options make, the /fp values nginx reports for each request)"""
+    (n.workdir / HELPER.name).write_text(HELPER.read_text())
+    out = n.exec("python3", f"/etc/nginx/test/{HELPER.name}", str(port), "1" if tls else "0", str(requests),
+                 str(maxseg), str(rcvbuf), "1" if fastopen else "0")
+    data = json.loads(out)
+    return bytes.fromhex(data["syn"]), list(data["fp"])
 
 
 def in_container(n: Nginx, port: int, tls: bool, requests: int = 1, maxseg: int = 0,
                  rcvbuf: int = 0) -> tuple[str, list[str]]:
     """(the reference's JA4T for the SYN these socket options make, the value nginx reports for each request)"""
-    (n.workdir / HELPER.name).write_text(HELPER.read_text())
-    out = n.exec("python3", f"/etc/nginx/test/{HELPER.name}", str(port), "1" if tls else "0", str(requests),
-                 str(maxseg), str(rcvbuf))
-    data = json.loads(out)
-    want = ref_ja4t.from_syn(bytes.fromhex(data["syn"]))
-    assert want is not None and SHAPE.match(want), data["syn"]
-    return want, list(data["ja4t"])
+    syn, fps = run_client(n, port, tls, requests, maxseg, rcvbuf)
+    want = ref_ja4t.from_syn(syn)
+    assert want is not None and SHAPE.match(want), syn.hex()
+    return want, [fp["ja4t"] for fp in fps]
 
 
 @pytest.mark.parametrize("maxseg, rcvbuf", [(0, 0), (1000, 0), (0, 4096), (536, 2048)])

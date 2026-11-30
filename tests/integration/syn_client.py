@@ -2,14 +2,15 @@
 # Copyright (c) 2026 nginx-clientfp contributors
 
 """Runs inside a test container (standard library only, Python 3.11 or later): the SYN that the container's
-kernel sends with some socket options, and $clientfp_ja4t as nginx reports it for a connection with the same
-options (test_ja4t.py).
+kernel sends with some socket options, and the fingerprints that nginx reports for a connection with the same
+options (test_ja4t.py, test_tcpfp.py).
 
-    python3 ja4t_client.py <port> <tls: 0|1> <requests> <TCP_MAXSEG or 0> <SO_RCVBUF or 0>
+    python3 syn_client.py <port> <tls: 0|1> <requests> <TCP_MAXSEG or 0> <SO_RCVBUF or 0> <fastopen: 0|1>
 
-Prints one JSON object: {"syn": hex of the SYN that a listener with TCP_SAVE_SYN saved, "ja4t": [the value of each
-request]}. The requests go one after the other on one keep-alive connection, to /fp of tests/integration/
-clientfp-test.conf.
+Prints one JSON object: {"syn": hex of the SYN that a listener with TCP_SAVE_SYN saved, "fp": [the JSON object of
+/fp of tests/integration/clientfp-test.conf for each request]}. The requests go one after the other on one
+keep-alive connection. With fastopen 1 (cleartext only), both connections start with sendto(MSG_FASTOPEN): the
+servers give no cookie, so each SYN asks for one.
 """
 
 from __future__ import annotations
@@ -18,9 +19,10 @@ import json
 import socket
 import ssl
 import sys
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 TCP_SAVE_SYN, TCP_SAVED_SYN = 27, 28
+REQUEST = b"GET /fp HTTP/1.1\r\nHost: localhost\r\n\r\n"
 
 
 def client(maxseg: int, rcvbuf: int) -> socket.socket:
@@ -33,19 +35,28 @@ def client(maxseg: int, rcvbuf: int) -> socket.socket:
     return s
 
 
-def saved_syn(maxseg: int, rcvbuf: int) -> bytes:
+def connect(s: socket.socket, addr: tuple[str, int], fastopen: bool, data: bytes) -> bool:
+    """Connects; with fastopen, sends data with the SYN's connection. True if data was sent."""
+    if fastopen:
+        s.sendto(data, socket.MSG_FASTOPEN, addr)
+        return True
+    s.connect(addr)
+    return False
+
+
+def saved_syn(maxseg: int, rcvbuf: int, fastopen: bool) -> bytes:
     with socket.socket() as srv:
         srv.setsockopt(socket.IPPROTO_TCP, TCP_SAVE_SYN, 1)
         srv.bind(("127.0.0.1", 0))
         srv.listen()
         with client(maxseg, rcvbuf) as c:
-            c.connect(srv.getsockname())
+            connect(c, srv.getsockname(), fastopen, b"x")
             conn, _ = srv.accept()
             with conn:
                 return conn.getsockopt(socket.IPPROTO_TCP, TCP_SAVED_SYN, 512)
 
 
-def response_ja4t(f: BinaryIO) -> str:
+def response(f: BinaryIO) -> dict[str, Any]:
     status = f.readline()
     length = 0
     while (line := f.readline()) not in (b"\r\n", b""):
@@ -54,12 +65,13 @@ def response_ja4t(f: BinaryIO) -> str:
             length = int(value)
     if b" 200 " not in status:
         raise SystemExit(f"unexpected status line {status!r}")
-    return str(json.loads(f.read(length))["ja4t"])
+    fp: dict[str, Any] = json.loads(f.read(length))
+    return fp
 
 
-def nginx_ja4t(port: int, tls: bool, requests: int, maxseg: int, rcvbuf: int) -> list[str]:
+def nginx_fp(port: int, tls: bool, requests: int, maxseg: int, rcvbuf: int, fastopen: bool) -> list[dict[str, Any]]:
     s = client(maxseg, rcvbuf)
-    s.connect(("127.0.0.1", port))
+    sent = connect(s, ("127.0.0.1", port), fastopen, REQUEST)
     if tls:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -68,16 +80,20 @@ def nginx_ja4t(port: int, tls: bool, requests: int, maxseg: int, rcvbuf: int) ->
         s = ctx.wrap_socket(s, server_hostname="localhost")
     values = []
     with s, s.makefile("rb") as f:
-        for _ in range(requests):
-            s.sendall(b"GET /fp HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            values.append(response_ja4t(f))
+        for i in range(requests):
+            if i or not sent:
+                s.sendall(REQUEST)
+            values.append(response(f))
     return values
 
 
 def main(argv: list[str]) -> None:
     port, tls, requests, maxseg, rcvbuf = int(argv[1]), argv[2] == "1", int(argv[3]), int(argv[4]), int(argv[5])
-    syn = saved_syn(maxseg, rcvbuf)
-    print(json.dumps({"syn": syn.hex(), "ja4t": nginx_ja4t(port, tls, requests, maxseg, rcvbuf)}))
+    fastopen = argv[6] == "1"
+    if fastopen and tls:
+        raise SystemExit("fastopen is for cleartext only")
+    syn = saved_syn(maxseg, rcvbuf, fastopen)
+    print(json.dumps({"syn": syn.hex(), "fp": nginx_fp(port, tls, requests, maxseg, rcvbuf, fastopen)}))
 
 
 if __name__ == "__main__":
