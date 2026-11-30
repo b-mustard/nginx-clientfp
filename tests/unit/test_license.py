@@ -73,8 +73,9 @@ def test_pyproject_names_the_license() -> None:
 def test_documents_from_other_sources_keep_their_license() -> None:
     ja4 = (REPO / "doc" / "ja4_sig.md").read_text()
     assert "BSD-3-Clause" in ja4 and "Copyright (c) 2026 FoxIO" in ja4
-    assert "CC BY 4.0" in (REPO / "doc" / "nDPI_TLS_Fingerprint.md").read_text()
+    for draft in ("nDPI_TLS_Fingerprint.md", "nDPI_TCP_fingerprint.md"):
+        assert "CC BY 4.0" in (REPO / "doc" / draft).read_text()
     readme = (REPO / "README.md").read_text()
     license_section = readme[readme.index("## License"):]
-    for name in ("LICENSE", "doc/ja4_sig.md", "doc/nDPI_TLS_Fingerprint.md"):
+    for name in ("LICENSE", "doc/ja4_sig.md", "doc/nDPI_TLS_Fingerprint.md", "doc/nDPI_TCP_fingerprint.md"):
         assert name in license_section
