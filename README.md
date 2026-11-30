@@ -111,7 +111,7 @@ Made by the build, not in git:
 
 ## License
 
-BSD-2-Clause, the license of nginx itself: see [LICENSE](LICENSE). Two documents keep the license of their source:
+BSD-2-Clause, the license of nginx itself: see [LICENSE](LICENSE). Three documents keep the license of their source:
 
 - `doc/ja4_sig.md` is derived from FoxIO's `JA4.md` and is under BSD-3-Clause, Copyright (c) 2026 FoxIO.
-- `doc/nDPI_TLS_Fingerprint.md` is ntop's draft, under CC BY 4.0.
+- `doc/nDPI_TLS_Fingerprint.md` and `doc/nDPI_TCP_fingerprint.md` are ntop's drafts, under CC BY 4.0.
