@@ -28,3 +28,5 @@ that the project is free of FoxIO's copyright.
   one and leaves the choice to the implementation.
 - Automatic: the document gives the license and patent status of JA4T first, so that the maintainer knows it before
   deciding to implement JA4T. This decision does not add JA4T to the module.
+
+Note: decision 050 settles the patent claim.
