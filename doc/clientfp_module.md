@@ -7,9 +7,11 @@ Client fingerprints for nginx, compiled into the `nginx-clientfp` package:
   the supported groups.
 - **HTTP/2 signature**: the Akamai passive HTTP/2 fingerprint (`S|WU|P|PS`) and its MD5.
 - **JA4T**: the TCP fingerprint of the client's SYN: window, TCP options, MSS and window scale.
+- **TCPFP**: the nDPI TCP fingerprint (draft v0.5) of the same SYN: TCP flags, initial TTL, window and a hash of the
+  TCP options; with the options string that was hashed, the MSS and the TCP Fast Open state.
 
-Specifications: `doc/ja4_sig.md`, `doc/tlsfp_sig.md`, `doc/http2_sig.md` and `doc/ja4t.md` in the project
-repository.
+Specifications: `doc/ja4_sig.md`, `doc/tlsfp_sig.md`, `doc/http2_sig.md`, `doc/ja4t.md` and `doc/tcpfp_sig.md` in
+the project repository.
 
 ## Variables
 
@@ -25,6 +27,10 @@ repository.
 | `$clientfp_http2_hash` | `52d84b11737d980aef856699f885ca86` | as above |
 | `$clientfp_http2_overflow` | `0` / `1` | as above |
 | `$clientfp_ja4t` | `64240_2-1-3-1-1-4_1460_8` | not TCP (HTTP/3); no saved SYN (see below) |
+| `$clientfp_tcpfp` | `2_64_64240_789c1d1f` | as `$clientfp_ja4t` |
+| `$clientfp_tcpfp_raw` | `2,4,8,1,3:7` (the options string that was hashed) | as above; no option left (no options) |
+| `$clientfp_tcpfp_mss` | `1460` (`0`: no MSS option) | `$clientfp_tcpfp` is empty |
+| `$clientfp_tcpfp_fastopen` | `0` none, `1` TFO cookie request, `2` TFO cookie | `$clientfp_tcpfp` is empty |
 
 - JA4 is computed from the **first** ClientHello of the connection (not the one after a HelloRetryRequest).
   Every request on the connection sees the same value.
@@ -49,6 +55,11 @@ repository.
   with a SYN cookie (listen queue full, for example during a SYN flood), for a connection accepted before nginx
   started or while `clientfp` was off, and on UNIX-domain sockets. Malformed TCP options end the list of option
   kinds; a Window Scale option with shift 0 gives `0`, a missing one `00` (decision 051, `doc/ja4t.md`).
+- TCPFP is computed from the same SYN as JA4T, so it is empty in the same cases and describes the same TCP peer.
+  Its TTL is the one that arrives at nginx, rounded up to 32, 64, 128, 192 or 255. Unlike JA4T, it leaves out the
+  MSS value and TCP Fast Open (with the NOPs next to it), so one stack gives one TCPFP on every network path, with
+  or without a TFO cookie; `$clientfp_tcpfp_mss` and `$clientfp_tcpfp_fastopen` give these values. The fingerprint
+  ends with a hash of `$clientfp_tcpfp_raw` (decision 053, `doc/tcpfp_sig.md`).
 
 ## Directives
 
@@ -99,12 +110,13 @@ spoof these headers.
       clientfp_request_header X-Client-TLSFP $clientfp_tlsfp;
       clientfp_request_header X-Client-HTTP2-FP $clientfp_http2;
       clientfp_request_header X-Client-JA4T $clientfp_ja4t;
+      clientfp_request_header X-Client-TCPFP $clientfp_tcpfp;
 
 ## Logging example
 
     log_format clientfp '$remote_addr [$time_local] "$request" $status ja4=$clientfp_ja4 '
                         'tlsfp=$clientfp_tlsfp/$clientfp_tlsfp_registry h2="$clientfp_http2" '
-                        'ja4t=$clientfp_ja4t';
+                        'ja4t=$clientfp_ja4t tcpfp=$clientfp_tcpfp';
     access_log /var/log/nginx/clientfp.log clientfp;
 
 ## Implementation notes
@@ -129,14 +141,15 @@ spoof these headers.
   formatted on first use. Unknown and GREASE extensions are seen exactly as sent.
 - TLSFP: computed once from the same ClientHello by its own parser (`clientfp_tlsfp.c`); the lists are sorted in
   temporary memory freed at once, and only the 49-byte string is kept per connection.
-- Hashes: SHA-256 (JA4, TLSFP) is the module's own (`clientfp_sha256.c`); the HTTP/2 MD5 is nginx's `ngx_md5`.
-  The module calls no TLS library function.
+- Hashes: SHA-256 (JA4, TLSFP) is the module's own (`clientfp_sha256.c`), and so is MurmurHash3 (TCPFP, in
+  `clientfp_tcpfp.c`); the HTTP/2 MD5 is nginx's `ngx_md5`. The module calls no TLS library function.
 - HTTP/2: a small patch on `src/http/v2/ngx_http_v2.c` (`patches/nginx/<line>/`) reports SETTINGS,
   WINDOW_UPDATE, PRIORITY frames and pseudo-header names to the module. About 600 bytes per HTTP/2 connection.
-- JA4T, without a patch of its own: the module's `init_module` handler, which runs in the master process after
-  nginx opens its listening sockets, sets `TCP_SAVE_SYN` on the TCP listening sockets of the `http {}` block. The
-  kernel then keeps the IP and TCP headers of each client's SYN (typically 60 to 80 bytes) until the first use of
-  `$clientfp_ja4t` on the connection reads them with `getsockopt(TCP_SAVED_SYN)`, or until the connection ends.
-  The fingerprint (`clientfp_ja4t.c`) is kept with the connection's other results. Linux only.
+- JA4T and TCPFP, without a patch of their own: the module's `init_module` handler, which runs in the master
+  process after nginx opens its listening sockets, sets `TCP_SAVE_SYN` on the TCP listening sockets of the
+  `http {}` block. The kernel then keeps the IP and TCP headers of each client's SYN (typically 60 to 80 bytes)
+  until the first use of a JA4T or TCPFP variable on the connection reads them with `getsockopt(TCP_SAVED_SYN)`,
+  or until the connection ends. Both fingerprints (`clientfp_ja4t.c`, `clientfp_tcpfp.c`) are computed from that
+  one read and kept with the connection's other results. Linux only.
 - TLS: nginx is linked with the distribution's libssl; system-wide TLS configuration applies as for the
   distribution's own nginx.

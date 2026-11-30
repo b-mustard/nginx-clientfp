@@ -18,3 +18,5 @@ The maintainer asked for a description of ntop's nDPI TCP fingerprint (TCPFP), w
 - The draft's test vectors were not checked yet: running the draft's reference code from the download was not
   permitted. An independent reference implementation, as for TLSFP, can check them when TCPFP is implemented.
 - This decision does not add TCPFP to the module.
+
+Note: decision 053 adds TCPFP to the module; its reference implementation reproduces the draft's test vectors.

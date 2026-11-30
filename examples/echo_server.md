@@ -1,8 +1,8 @@
 # Echo example: see the fingerprints your application receives
 
 `echo_server.py` is a small HTTP server. It answers every request with the request headers it received, as JSON.
-Put it behind nginx-clientfp, and you see the fingerprint headers (JA4, TLSFP, HTTP/2, JA4T) that nginx adds for
-an application.
+Put it behind nginx-clientfp, and you see the fingerprint headers (JA4, TLSFP, HTTP/2, JA4T, TCPFP) that nginx adds
+for an application.
 
 ```
 client --TLS, HTTP/2 or HTTP/3--> nginx-clientfp :8443 --HTTP/1.1 + X-Client-* headers--> echo_server.py :8081
@@ -169,15 +169,17 @@ curl 8.5.0 on Ubuntu 24.04, with the long `X-Client-JA4-R` and `X-Client-JA4-RO`
 }
 ```
 
-This reply was recorded before JA4T was added. `fingerprints` now also has `X-Client-JA4T`, the TCP fingerprint of
-the client's SYN (`doc/ja4t.md` in the repository). For a request from the test machine itself, it describes the
-loopback interface of Linux, for example `65495_2-4-8-1-3_65495_7`.
+This reply was recorded before JA4T and TCPFP were added. `fingerprints` now also has `X-Client-JA4T`, the TCP
+fingerprint of the client's SYN (`doc/ja4t.md` in the repository), and `X-Client-TCPFP`, `X-Client-TCPFP-Raw`,
+`X-Client-TCPFP-MSS` and `X-Client-TCPFP-Fastopen`, the nDPI TCP fingerprint of the same SYN with its options
+string, MSS and TCP Fast Open state (`doc/tcpfp_sig.md`). For a request from the test machine itself, they describe
+the loopback interface of Linux, for example `65495_2-4-8-1-3_65495_7` and `2_64_65495_789c1d1f`.
 
 The values depend on the client. Try other clients:
 
 ```sh
 curl -k --http1.1 https://localhost:8443/   # HTTP/1.1: JA4 and TLSFP, but no HTTP/2 fingerprint
-curl -k --http3 https://localhost:8443/     # HTTP/3: the JA4 starts with "q", and there is no JA4T
+curl -k --http3 https://localhost:8443/     # HTTP/3: the JA4 starts with "q", and there is no JA4T or TCPFP
 curl -k https://localhost:8443/fp           # the same values from nginx itself, without the echo server
 ```
 

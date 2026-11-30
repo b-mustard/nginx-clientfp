@@ -3,8 +3,8 @@
 TCPFP is ntop's passive fingerprint of a client's TCP/IP stack, from the first SYN of a connection. Source:
 [nDPI_TCP_fingerprint.md](nDPI_TCP_fingerprint.md), draft version 0.5, imported unchanged from `ntop/nDPI` branch
 `dev`, `fingerprint/nDPI_TCP_fingerprint.md` at commit `5915c399c069` (2026-10-11), CC BY 4.0, © ntop (decision
-052). These notes are our own: a summary, what was checked, how TCPFP compares with the module's JA4T, and what an
-implementation in nginx would need. The module does not compute TCPFP.
+052). These notes are our own: a summary, what was checked, how TCPFP compares with the module's JA4T, and how the
+module computes it (decision 053).
 
 ---
 
@@ -48,11 +48,15 @@ cursor moves one octet, so the length octet is read as the next kind, a NOP (dra
 - JA4T. Section 12.1 of the draft gives the JA4T of 12 of its test SYNs. Our JA4T reference
   (`tools/clientfp/fp/ja4t.py`) gives the same 12 values for the option bytes of Appendix A, including the trailing
   EOL bytes of the Apple SYNs (`…-8-4-0-0`). The draft and `doc/ja4t.md` describe JA4T in the same way.
-- TCPFP itself was not checked. Running the draft's reference code (Appendix B) from the downloaded file was not
-  permitted, so its test vectors (Appendix A) and its MurmurHash3 known answers are unverified (decision 052). Before
-  an implementation is trusted, an independent reference implementation must reproduce them, as
-  `tools/clientfp/fp/tlsfp.py` does for TLSFP. That check found errors in the vectors of the TLS draft
-  (`doc/tlsfp_sig.md` section 3).
+- TCPFP. Our reference (`tools/clientfp/fp/tcpfp.py`), written from the text of sections 4 to 8 and not from the
+  draft's Appendix B, reproduces every test vector of Appendix A (R1 to R12, 1 to 13): fingerprint, `R`, `tcp_mss`
+  and `tcp_fastopen`. It also gives the hash of the worked example (section 6.7) and the tokens of section 6.4.1.
+  Its MurmurHash3_x86_32 gives the draft's known answers and SMHasher's verification value (`B0F57EE3`), which does
+  not come from the draft. The draft has no errata so far; decision 053 says what to do if one turns up: the text
+  wins.
+- The module's C core (`clientfp_tcpfp.c`) is checked against the reference by `tests/test_c_core.py` and fuzzed
+  by `tests/test_fuzz.py`; `tests/integration/test_tcpfp.py` compares what nginx reports with the reference's
+  values for SYNs from the kernel, TCP Fast Open included.
 
 ## 3. TCPFP and JA4T
 
@@ -76,16 +80,29 @@ operating system, JA4T also shows tunnels, VPNs and proxies. With `tcp_mss` next
 TCPFP also separates stacks that JA4T does not: ECN setup and the initial TTL. JA4T can be read and compared by
 eye; for TCPFP only `R` can.
 
-## 4. TCPFP in nginx, if it is implemented
+## 4. TCPFP in nginx (decision 053)
 
-- The input is the SYN that the module already reads for JA4T (`TCP_SAVED_SYN`, decision 051): the IP header gives
-  the TTL or hop limit, and the TCP header gives the flags. One read could give both fingerprints. No new capture
-  and no nginx patch.
-- The saved SYN is always the client's SYN (SYN set, ACK clear), the segment that the draft selects.
-- The TTL is the one that arrives at nginx. Behind a proxy or a load balancer, both fingerprints describe the proxy
-  (`doc/ja4t.md` section 4).
-- A pure-C core, like `clientfp_ja4t.c`, with MurmurHash3_x86_32. Austin Appleby put MurmurHash3 in the public
-  domain. As for TLSFP (decision 022), the code would be written from the draft, with an independent Python
-  reference that reproduces the draft's vectors; nDPI's own code is under LGPLv3.
-- To decide with the maintainer: the variable names, whether `R`, `tcp_mss` and `tcp_fastopen` get variables of
-  their own, and whether the packaged `nginx.conf` sends a header.
+| Variable | Value |
+|---|---|
+| `$clientfp_tcpfp` | The fingerprint, for example `2_64_64240_789c1d1f` |
+| `$clientfp_tcpfp_raw` | `R`, for example `2,4,8,1,3:7`; empty when `R` is empty, as the draft exports `R` only then |
+| `$clientfp_tcpfp_mss` | `tcp_mss`, decimal; `0` without a well-formed MSS option |
+| `$clientfp_tcpfp_fastopen` | `tcp_fastopen`: `0`, `1` or `2` |
+
+The packaged `nginx.conf` sends `X-Client-TCPFP`. How the module applies the draft:
+
+- Input: the SYN that the module already reads for JA4T (`TCP_SAVED_SYN`, decision 051). The first use of a JA4T
+  or TCPFP variable on a connection reads it once and computes both fingerprints, which the connection keeps. No
+  new capture and no nginx patch. All four variables are empty when `$clientfp_ja4t` is: HTTP/3, `clientfp off`,
+  no saved SYN.
+- Section 6.1: the kernel saves the SYN that opened the connection, after it has reassembled any fragments, so the
+  TCP header is whole and there is one TCPFP per connection. The core still checks the header and the data offset.
+- Section 6.2: the kernel saves only a client's SYN, with SYN set and ACK clear. The core still checks the flags.
+- Section 6.3: the TTL or hop limit is the one in the saved IP header, as it arrives at nginx. Behind a proxy or a
+  load balancer, TCPFP describes the proxy, as JA4T does (`doc/ja4t.md` section 4).
+- Section 7 decides on the octets after the length octet, whatever the length octet says: kind 253 with length 2
+  followed by `F9 89` counts as experimental TCP Fast Open. The text says so, and the module follows it.
+- Not in the module: the OS database (section 9) and the scanner flow risks (section 10).
+- Code: `clientfp_tcpfp.c`, pure C, written from the draft; no nDPI code (LGPLv3) is used. MurmurHash3_x86_32 is the
+  module's own, from Austin Appleby's public-domain algorithm. `R` is at most 155 characters (draft section 6.4,
+  note 8); the core checks the bound as it writes.

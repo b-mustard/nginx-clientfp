@@ -225,7 +225,8 @@ can keep a copy of the SYN. The module uses this (decision 051):
   at each reload, also on the sockets that a reload or a binary upgrade inherits. With `clientfp off` it clears the
   option. Thus nginx needs no patch for JA4T.
 - The first use of `$clientfp_ja4t` on a connection reads the copy, and the fingerprint is kept with the
-  connection. For HTTP/2, the module reads it from the TCP connection, not from the stream.
+  connection. For HTTP/2, the module reads it from the TCP connection, not from the stream. The same read gives
+  the TCPFP of the SYN (decision 053, `doc/tcpfp_sig.md`).
 - The packages are for Linux only, so `TCP_SAVED_SYN` is sufficient. FreeBSD and macOS do not have it.
 - Behind a load balancer or a proxy (for example with the PROXY protocol), the saved SYN comes from the proxy
   (section 4).
