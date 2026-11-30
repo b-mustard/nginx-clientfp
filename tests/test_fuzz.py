@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: BSD-2-Clause
 # Copyright (c) 2026 nginx-clientfp contributors
 
-"""libFuzzer runs of the module's C cores (t3): tests/fuzz/fuzz_{ja4,h2,tlsfp,hello,ja4t}.c with ASan + UBSan, seeded
-with every recorded ClientHello (as a message, as TLS records, as QUIC CRYPTO fragments), a few HTTP/2 event streams,
-and saved SYNs and TCP option lists (JA4T).
+"""libFuzzer runs of the module's C cores (t3): tests/fuzz/fuzz_{ja4,h2,tlsfp,hello,ja4t,tcpfp}.c with ASan + UBSan,
+seeded with every recorded ClientHello (as a message, as TLS records, as QUIC CRYPTO fragments), a few HTTP/2 event
+streams, saved SYNs and TCP option lists (JA4T), and saved SYNs and the TCP headers of the draft's vectors (TCPFP).
 `--fuzz-seconds` per target (default 60).
 
 Any crash, sanitizer report, leak or timeout fails the test; the reproducer is kept in build/fuzz/<target>/.
@@ -52,6 +52,7 @@ SOURCES: dict[str, tuple[str, ...]] = {
     "tlsfp": ("clientfp_tlsfp.c", "clientfp_sha256.c"),
     "hello": ("clientfp_hello.c", "clientfp_ja4.c", "clientfp_tlsfp.c", "clientfp_sha256.c"),
     "ja4t": ("clientfp_ja4t.c",),
+    "tcpfp": ("clientfp_tcpfp.c",),
 }
 
 
@@ -63,6 +64,17 @@ def _seed_ja4t(corpus: Path) -> None:
         (corpus / f"syn{i}").write_bytes(b"\x00" + syn)
     for i, opts in enumerate((LINUX, WINDOWS, APPLE, bytes.fromhex("020405b4" "0101080a"))):
         (corpus / f"tcp{i}").write_bytes(b"\x01\xfa\xf0" + opts)
+
+
+def _seed_tcpfp(corpus: Path) -> None:
+    # even first byte: a saved SYN; odd: the TTL (1 byte) and a TCP header (tests/fuzz/fuzz_tcpfp.c)
+    from .unit.test_fp_ja4t import LOOPBACK_V4, LOOPBACK_V6
+    from .unit.test_fp_tcpfp import VECTORS, tcp
+
+    for i, syn in enumerate((LOOPBACK_V4, LOOPBACK_V6)):
+        (corpus / f"syn{i}").write_bytes(b"\x00" + syn)
+    for name, (flags, ttl, window, opts, *_) in VECTORS.items():
+        (corpus / f"tcp{name}").write_bytes(b"\x01" + bytes([ttl]) + tcp(opts, window, flags))
 
 
 def _seed_h2(corpus: Path) -> None:
@@ -79,7 +91,7 @@ def test_fuzz(ctest_image: str, target: str, request: pytest.FixtureRequest) -> 
     if work.exists():
         shutil.rmtree(work)
     corpus.mkdir(parents=True)
-    {"h2": _seed_h2, "hello": _seed_hello, "ja4t": _seed_ja4t}.get(target, _seed_ja4)(corpus)
+    {"h2": _seed_h2, "hello": _seed_hello, "ja4t": _seed_ja4t, "tcpfp": _seed_tcpfp}.get(target, _seed_ja4)(corpus)
     rel = work.relative_to(REPO)
     script = (
         f"set -e; clang -g -O1 -fsanitize=fuzzer,address,undefined -fno-sanitize-recover=all "

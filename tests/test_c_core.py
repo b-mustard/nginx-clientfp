@@ -18,7 +18,10 @@ TLSFP core releases every buffer it allocates).
 - SHA-256: hashlib's digest for every length around the block boundaries, fed in pieces of every size;
 - JA4T (decision 051): every option kind with every length byte, random option lists with EOL, NOP, unknown kinds
   and broken lengths, and random IPv4 / IPv6 SYNs with extension headers, cut and corrupted, give the reference's
-  fingerprint, or no fingerprint where the reference finds no TCP header.
+  fingerprint, or no fingerprint where the reference finds no TCP header;
+- TCPFP (decision 053): the draft's test vectors, the same kinds of input with TCP Fast Open, MPTCP and RFC 6994
+  options next to NOP runs, and random flags and TTLs, give the reference's fingerprint, raw options string, MSS
+  and TCP Fast Open state; MurmurHash3 gives the reference's hash for every length around the block size.
 """
 
 from __future__ import annotations
@@ -35,11 +38,15 @@ import pytest
 from clientfp.fp import hello as ref_hello
 from clientfp.fp import ja4 as ref_ja4
 from clientfp.fp import ja4t as ref_ja4t
+from clientfp.fp import syn as ref_syn
+from clientfp.fp import tcpfp as ref_tcpfp
 from clientfp.fp import tlsfp as ref_tlsfp
 from clientfp.fp.tls import Extension, encode_client_hello, parse_client_hello
 
 from .conftest import REPO, VALGRIND
 from .unit.test_fp_ja4t import LOOPBACK_V4, LOOPBACK_V6
+from .unit.test_fp_tcpfp import VECTORS as TCPFP_VECTORS
+from .unit.test_fp_tcpfp import tcp as tcpfp_header
 
 pytestmark = [pytest.mark.docker]
 
@@ -66,6 +73,7 @@ DRIVERS: dict[str, tuple[str, ...]] = {
     "hello": ("clientfp_hello.c",),
     "sha256": ("clientfp_sha256.c",),
     "ja4t": ("clientfp_ja4t.c",),
+    "tcpfp": ("clientfp_tcpfp.c",),
 }
 
 
@@ -105,7 +113,7 @@ def drivers(request: pytest.FixtureRequest, ctest_image: str) -> Drivers:
     variant: str = request.param
     out = OUT / variant
     out.mkdir(parents=True, exist_ok=True)
-    srcs = sorted([*SRC.glob("clientfp_*.[ch]"), *(REPO / "tests" / "c").glob("*.c")])
+    srcs = sorted([*SRC.glob("clientfp_*.[ch]"), *(REPO / "tests" / "c").glob("*.[ch]")])
     cflags = VARIANTS[variant].cflags
     digest = hashlib.sha256(b"".join(p.read_bytes() for p in srcs) + " ".join(cflags).encode()).hexdigest()
     stamp = out / "drivers.sha256"
@@ -715,13 +723,15 @@ def test_ja4t_differential_options(drivers: Drivers) -> None:
     assert run_ja4t(drivers, [f"t 1 {bytes(41).hex()}"]) == [(2, "")]
 
 
-def _ja4t_syn(rng: random.Random) -> bytes:
-    """A SYN as TCP_SAVED_SYN could return it: IPv4 (with options) or IPv6 (with extension headers), then TCP."""
-    opts = _ja4t_options(rng)
+def _ja4t_syn(rng: random.Random, opts: bytes | None = None, flags: int = 0x002) -> bytes:
+    """A SYN as TCP_SAVED_SYN could return it: IPv4 (with options) or IPv6 (with extension headers), then TCP. The
+    TTL or hop limit is random."""
+    if opts is None:
+        opts = _ja4t_options(rng)
     opts += bytes(-len(opts) % 4)                       # padded with EOL, as stacks do
     doff = 5 + len(opts) // 4 if rng.random() < 0.9 else rng.randrange(16)
-    tcp = (rng.randbytes(12) + bytes([doff << 4, 0x02]) + rng.randrange(65536).to_bytes(2, "big") + rng.randbytes(4)
-           + opts)
+    tcp = (rng.randbytes(12) + bytes([doff << 4 | flags >> 8, flags & 0xFF]) + rng.randrange(65536).to_bytes(2, "big")
+           + rng.randbytes(4) + opts)
     if rng.random() < 0.5:
         ihl = 5 if rng.random() < 0.7 else rng.randrange(16)
         ip_options = rng.randbytes(4 * max(ihl - 5, 0))
@@ -762,3 +772,116 @@ def test_ja4t_differential_syn(drivers: Drivers) -> None:
         assert (status, fp) == (0, want), syn.hex()
     assert got[:2] == [(0, "65495_2-4-8-1-3_65495_7"), (0, "65476_2-4-8-1-3_65476_7")]
     assert accepted > len(syns) // 3
+
+
+# ------------------------------------------------------------------------------------------------- TCPFP
+
+TcpfpResult = tuple[int, str, str, int, int]          # status, fingerprint, R, MSS, TCP Fast Open state
+
+
+def run_tcpfp(drivers: Drivers, cases: list[str]) -> list[TcpfpResult]:
+    out = drivers.run("tcpfp", "".join(c + "\n" for c in cases)).splitlines()
+    assert len(out) == len(cases)
+    res = []
+    for line in out:
+        status, fp, raw, mss, fastopen = line.split("\t")
+        res.append((int(status), fp, raw, int(mss), int(fastopen)))
+    return res
+
+
+def _tcpfp_want(ttl: int, tcp: bytes) -> TcpfpResult:
+    got = ref_tcpfp.from_tcp(ttl, tcp)
+    if got is not None:
+        return (0, got.fingerprint, got.raw, got.mss, got.fastopen)
+    complete = len(tcp) >= 20 and 20 <= (tcp[12] >> 4) * 4 <= len(tcp)
+    return (2 if complete else 1, "", "", 0, 0)        # ENOSYN: a whole header that is not a SYN without ACK
+
+
+def _tcpfp_options(rng: random.Random) -> bytes:
+    """Up to 40 option bytes: the JA4T mix, plus what the TCPFP value policy treats apart: TCP Fast Open (kind 34,
+    and 253/254 with experiment ID F989) with and without cookies, next to runs of NOPs; MPTCP subtypes; RFC 6994
+    options; lengths that point past the end."""
+    out = b""
+    while len(out) < 40 and rng.random() < 0.85:
+        r = rng.random()
+        length = rng.choice((0, 1, 2, 3, 4, 5, 6, 10, 12, 18, rng.randrange(256)))
+        if r < 0.15:
+            out += b"\x01" * rng.randrange(1, 4)
+        elif r < 0.3:
+            out += bytes([34, length]) + rng.randbytes(min(max(length - 2, 0), 10))
+        elif r < 0.42:
+            exid = b"\xf9\x89" if rng.random() < 0.6 else rng.randbytes(2)
+            out += bytes([rng.choice((253, 254)), length]) + exid + rng.randbytes(min(max(length - 4, 0), 6))
+        elif r < 0.5:
+            subtype = rng.choice((0x00, 0x01, 0x10, 0x11, 0x20, rng.randrange(256)))
+            out += bytes([30, length, subtype]) + rng.randbytes(min(max(length - 3, 0), 9))
+        elif r < 0.55:
+            out += bytes([28, 4]) + rng.randbytes(2)
+        else:
+            out += _ja4t_options(rng)[:rng.randrange(1, 12)]
+    return out[:40]
+
+
+def _tcpfp_flags(rng: random.Random) -> int:
+    return rng.choice((0x002, 0x002, 0x002, 0x0C2, 0x1C2, 0x012, 0x010, rng.randrange(4096)))
+
+
+def test_tcpfp_vectors(drivers: Drivers) -> None:
+    cases = [(ttl, tcpfp_header(opts, window, flags)) for flags, ttl, window, opts, *_ in TCPFP_VECTORS.values()]
+    got = run_tcpfp(drivers, [f"t {ttl} {tcp.hex()}" for ttl, tcp in cases])
+    for (flags, ttl, window, opts, raw, fp, mss, fastopen), res in zip(TCPFP_VECTORS.values(), got):
+        assert res == (0, fp, raw, mss, fastopen), raw
+
+
+def test_tcpfp_differential_options(drivers: Drivers) -> None:
+    rng = random.Random(53)
+    tail = bytes.fromhex("f989" "0101" "020405b4" "030307" "1e")
+    cases = [(64, tcpfp_header(bytes([kind, length]) + tail))
+             for kind in (0, 1, 2, 3, 4, 5, 8, 19, 28, 29, 30, 34, 253, 254, 255) for length in range(256)]
+    cases += [(64, tcpfp_header(bytes([kind, length]) + bytes(38)))
+              for kind in (34, 253, 254, 255) for length in range(256)]
+    for _ in range(4000):
+        opts = _tcpfp_options(rng)
+        pad = rng.choice((b"\x00", b"\x01", bytes([rng.randrange(256)])))
+        opts += pad * (-len(opts) % 4)
+        tcp = tcpfp_header(opts, rng.choice((0, 1024, 64240, 65535, rng.randrange(65536))), _tcpfp_flags(rng))
+        if rng.random() < 0.05:
+            tcp = tcp[:rng.randrange(len(tcp) + 1)]
+        cases.append((rng.randrange(256), tcp))
+    got = run_tcpfp(drivers, [f"t {ttl} {tcp.hex()}" for ttl, tcp in cases])
+    accepted = 0
+    for (ttl, tcp), res in zip(cases, got):
+        assert res == _tcpfp_want(ttl, tcp), f"{ttl} {tcp.hex()}"
+        accepted += res[0] == 0
+    assert accepted > len(cases) // 2
+    longest = tcpfp_header(bytes([200, 40]) + bytes([200] * 38))
+    assert run_tcpfp(drivers, [f"t 64 {longest.hex()}"])[0][2] == "200" + ":200" * 38
+
+
+def test_tcpfp_differential_syn(drivers: Drivers) -> None:
+    rng = random.Random(54)
+    syns = [LOOPBACK_V4, LOOPBACK_V6, b""]
+    for _ in range(2000):
+        syn = _ja4t_syn(rng, _tcpfp_options(rng), _tcpfp_flags(rng))
+        cut = syn[:rng.randrange(len(syn) + 1)]
+        bad = bytearray(syn)
+        bad[rng.randrange(len(bad))] = rng.randrange(256)
+        syns += [syn, cut, bytes(bad)]
+    got = run_tcpfp(drivers, [f"s {s.hex()}" for s in syns])
+    accepted = 0
+    for syn, res in zip(syns, got):
+        parsed = ref_syn.parse(syn)
+        want = _tcpfp_want(parsed.ttl, parsed.tcp) if parsed is not None else (1, "", "", 0, 0)
+        assert res == want, syn.hex()
+        accepted += res[0] == 0
+    assert got[:2] == [(0, "2_64_65495_789c1d1f", "2,4,8,1,3:7", 65495, 0),
+                       (0, "2_64_65476_789c1d1f", "2,4,8,1,3:7", 65476, 0)]
+    assert accepted > len(syns) // 4
+
+
+def test_tcpfp_murmur3(drivers: Drivers) -> None:
+    rng = random.Random(55)
+    cases = [(rng.choice((0, 1, 0x9747B28C, 0xFFFFFFFF, rng.randrange(1 << 32))), rng.randbytes(n))
+             for n in [*range(70), 155, 156, 1000] for _ in range(3)]
+    out = drivers.run("tcpfp", "".join(f"m {seed} {data.hex()}\n" for seed, data in cases)).splitlines()
+    assert out == [f"{ref_tcpfp.murmur3_32(data, seed):08x}" for seed, data in cases]
