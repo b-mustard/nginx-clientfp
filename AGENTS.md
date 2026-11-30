@@ -61,9 +61,12 @@ See `tests/README.md` for what each suite covers.
 - Before every commit: `./build.sh check` (mypy and the fast tests).
 - C changes: `./build.sh test tests/test_c_core.py` (ASan + UBSan and valgrind); for parser changes also
   `./build.sh test tests/test_fuzz.py`.
-- nginx, module or patch changes: rebuild the package and the test builds, then run
-  `./build.sh test -m nginx --target ubuntu-24.04 --flavor <line>` for both lines. The other targets run the
-  package tests: `-k "not asan and not valgrind"`.
+- nginx, module or patch changes (decision 054): for both lines, build the ubuntu-26.04 package and the test
+  builds, then run `./build.sh test -m nginx --target ubuntu-26.04 --flavor <line>`. Do not test the other targets.
+- Before a release (decisions 045, 054): build all 8 packages from the release commit
+  (`./build.sh build --target all`) and the test builds for both lines. Run the full suite on ubuntu-26.04 for both
+  lines. On the other three targets, run the package tests for both lines: `-k "not asan and not valgrind"`. Also
+  run the C core and fuzz tests.
 - A new test must fail on the code it guards against. Run it once against the old build, or a deliberately
   broken one, before trusting it; then revert the break and rebuild.
 - Report results as they are: failures with their output, skipped steps as skipped.

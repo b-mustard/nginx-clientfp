@@ -91,10 +91,10 @@ The packaged `nginx.conf` adds `X-Client-JA4`, `X-Client-TLSFP`, `X-Client-HTTP2
 ```sh
 ./build.sh check                             # mypy + unit tests (no build needed)
 ./build.sh test                              # everything, incl. docker-based C, fuzz and nginx tests
-./build.sh test -m nginx --target ubuntu-24.04 --flavor 1.31
+./build.sh test -m nginx --target ubuntu-26.04 --flavor 1.31
 ```
 
-See [tests/README.md](tests/README.md).
+See [tests/README.md](tests/README.md): it says which tests to run for each commit and before a release.
 
 ## Layout
 
