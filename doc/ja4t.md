@@ -36,8 +36,11 @@ operating system or device, and it can show a tunnel, a VPN or a proxy between t
   not the Zeek script, not the Wireshark plugin and no other JA4+ implementation. It does not translate or adapt
   their code either. Write a JA4T implementation from this document, so that the code of the project stays free of
   FoxIO's copyright.
-- That rule is about copyright only. Decide about the patent claim before JA4T goes into the module, and record the
-  decision. This section gives FoxIO's statements. It is not legal advice.
+- FoxIO's patent claim does not stop the project from implementing JA4T (decision 050). Software patents are not
+  permitted where the maintainer lives, and it is doubtful that a way to list TCP option numbers in their order can
+  be patented at all. This decision is based on the maintainer's jurisdiction: users and redistributors in other
+  countries must check the situation there.
+- This section gives FoxIO's statements and the decisions of the project. It is not legal advice.
 
 This document itself is our own text, under the license of the project. It describes the behavior of FoxIO's
 implementations in our own words and contains none of their code.
