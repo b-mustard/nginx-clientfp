@@ -42,7 +42,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 
-from packager.model import newest_deb
+from packager.model import TARGETS, newest_deb
+from packager.testbuild import TARGET
 
 from ..conftest import REPO, VALGRIND
 
@@ -261,7 +262,7 @@ http {{
 
 
 SERVER_KINDS = ["pkg", "asan", "valgrind"]
-TEST_BUILD_IMAGE = "nginx-clientfp-build:ubuntu-24.04"
+TEST_BUILD_IMAGE = TARGETS[TARGET].build_image
 MEMCHECK_LINE = re.compile(r"^==\d+== ", re.M)
 
 

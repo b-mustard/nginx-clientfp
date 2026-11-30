@@ -53,13 +53,14 @@ CONFIGURE = [
 
 
 KINDS = ("asan", "valgrind")
+TARGET = "ubuntu-26.04"  # the build image the test builds are made and run in (decision 054)
 
 
 def out_dir(kind: str, v: Versions) -> Path:
     return REPO / "build" / kind / v.flavor.name
 
 
-def build(kind: str, v: Versions, jobs: int, target_name: str = "ubuntu-24.04") -> Path:
+def build(kind: str, v: Versions, jobs: int, target_name: str = TARGET) -> Path:
     target = TARGETS[target_name]
     root = tree.prepare(f"{kind}-src", v, "UNRELEASED")   # no package is made from a test build
     out = out_dir(kind, v)

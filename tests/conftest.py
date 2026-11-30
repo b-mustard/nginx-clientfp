@@ -24,7 +24,7 @@ VALGRIND = ("valgrind", "-q", "--error-exitcode=99", "--leak-check=full",
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    parser.addoption("--target", default="ubuntu-24.04", help="dist/<target>/ to test (integration tests)")
+    parser.addoption("--target", default="ubuntu-26.04", help="dist/<target>/ to test (integration tests)")
     parser.addoption("--flavor", default="1.31", help="nginx flavor to test: 1.31 or 1.30")
     parser.addoption("--fuzz-seconds", type=int, default=60, help="libFuzzer run time per target")
 
