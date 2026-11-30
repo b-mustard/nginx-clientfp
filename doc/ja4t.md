@@ -133,12 +133,14 @@ Thus the iOS SYN gives `65535_2-1-3-1-1-8-4-0-0_1460_6` in the blog post, in Fox
 `65535_2-1-3-1-1-8-4_1460_6` in Zeek.
 
 No source defines malformed options: an option length of 0 or 1, or an option that goes past the end of the TCP
-header. The implementation must define this behavior and test it.
+header. The Linux kernel accepts SYNs with such options and saves them as sent (decision 051).
 
-Open points for the implementation, to be decided with the maintainer:
-- The value of a Window Scale option with shift 0: `0` (blog post) or `00` (both implementations).
-- EOL: list each EOL byte (blog post, FoxIO's table, Wireshark) or stop at the first EOL (Zeek).
-- Malformed options.
+nginx-clientfp follows the blog post and FoxIO's table (decision 051):
+- A Window Scale option with shift 0 gives `0`; a missing one gives `00`.
+- EOL is a one-byte option, the same as NOP: each EOL byte is listed, and the parsing continues after it.
+- A malformed option ends the list: its kind is the last one listed. The MSS and the window scale come only from an
+  option of the correct length (4 and 3 bytes). If an option occurs more than once, the last one counts.
+- The MSS has at least two digits, as in both implementations. A window size of 0 gives `0`.
 
 ## 4. Which packet, and from which peer
 
@@ -204,10 +206,10 @@ A Linux 6.8 client on the loopback interface, read on the server side with `TCP_
   `64240_2-1-3-1-1-4_1460_8_1-2-4-8-R6`.
 - For nginx-clientfp, only JA4T is useful. nginx is the server, so a JA4TS would describe the nginx host itself.
 
-## 7. Capture in nginx (notes for the implementation)
+## 7. Capture in nginx
 
 The kernel completes the TCP handshake before `accept()` returns, so nginx never sees the SYN. On Linux, the kernel
-can keep a copy of the SYN:
+can keep a copy of the SYN. The module uses this (decision 051):
 
 - `setsockopt(fd, IPPROTO_TCP, TCP_SAVE_SYN, &one, sizeof(one))` on the listening socket (Linux 4.2 and later).
 - After `accept()`, `getsockopt(fd, IPPROTO_TCP, TCP_SAVED_SYN, buf, &len)` on the new socket gives the IP header
@@ -218,7 +220,12 @@ can keep a copy of the SYN:
 - With SYN cookies (`net.ipv4.tcp_syncookies`, used when the listen queue is full), the kernel keeps no state for
   the SYN and saves no copy. JA4T is then not available for the connection. This occurs during a SYN flood.
 - nginx opens its listening sockets in `ngx_open_listening_sockets()` and sets their options in
-  `ngx_configure_listening_sockets()`, both in `src/core/ngx_connection.c`.
+  `ngx_configure_listening_sockets()`, both in `src/core/ngx_connection.c`. Then it calls the `init_module`
+  handlers. The module's handler sets `TCP_SAVE_SYN` on the TCP listening sockets of the `http` block, at start and
+  at each reload, also on the sockets that a reload or a binary upgrade inherits. With `clientfp off` it clears the
+  option. Thus nginx needs no patch for JA4T.
+- The first use of `$clientfp_ja4t` on a connection reads the copy, and the fingerprint is kept with the
+  connection. For HTTP/2, the module reads it from the TCP connection, not from the stream.
 - The packages are for Linux only, so `TCP_SAVED_SYN` is sufficient. FreeBSD and macOS do not have it.
 - Behind a load balancer or a proxy (for example with the PROXY protocol), the saved SYN comes from the proxy
   (section 4).

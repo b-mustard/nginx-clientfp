@@ -19,6 +19,8 @@ fingerprinting built in:
   draft [doc/nDPI_TLS_Fingerprint.md](doc/nDPI_TLS_Fingerprint.md), implementation notes in
   [doc/tlsfp_sig.md](doc/tlsfp_sig.md).
 - **HTTP/2 signature**: Akamai passive HTTP/2 fingerprint, spec in [doc/http2_sig.md](doc/http2_sig.md).
+- **JA4T**: TCP fingerprint of the client's SYN (window, TCP options, MSS, window scale), spec in
+  [doc/ja4t.md](doc/ja4t.md). The Linux kernel keeps the SYN for nginx (`TCP_SAVE_SYN`).
 
 The fingerprints are available as `$clientfp_*` variables and are passed to upstreams as request headers that
 clients cannot spoof. Module reference: [doc/clientfp_module.md](doc/clientfp_module.md).
@@ -77,7 +79,8 @@ package.
 
 The package replaces the distro's `nginx`/`nginx-common` and keeps their layout (`sites-available/`,
 `sites-enabled/`, `snippets/`, `modules-enabled/`, user `www-data`, systemd unit, logrotate, man page).
-The packaged `nginx.conf` adds `X-Client-JA4`, `X-Client-TLSFP` and `X-Client-HTTP2-FP` to every upstream request.
+The packaged `nginx.conf` adds `X-Client-JA4`, `X-Client-TLSFP`, `X-Client-HTTP2-FP` and `X-Client-JA4T` to every
+upstream request.
 
 ## Test
 
@@ -96,7 +99,7 @@ See [tests/README.md](tests/README.md).
 | `doc/` | Specs, module reference, decision log (`doc/ai_dec/`) |
 | `packager/` | Python build orchestration, `debian/` templates, build Dockerfile |
 | `patches/nginx/<line>/` | nginx patches: HTTP/2 hooks, ClientHello capture hooks |
-| `nginx_module/` | `ngx_http_clientfp_module`: nginx glue and pure-C cores (capture, JA4, TLSFP, HTTP/2, SHA-256) |
+| `nginx_module/` | `ngx_http_clientfp_module`: glue and C cores (capture, JA4, TLSFP, HTTP/2, JA4T, SHA-256) |
 | `tools/clientfp/` | Python package: reference implementations and live probes |
 | `tests/` | pytest suites, C drivers, fuzz targets, test Dockerfiles, valgrind suppressions |
 | `examples/` | Echo upstream and nginx site that show the added headers; `echo_server.md` is the end-to-end guide |
