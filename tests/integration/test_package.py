@@ -118,3 +118,4 @@ def test_packaged_config_valid(nginx_pkg: Nginx) -> None:
     conf = nginx_pkg.exec("cat", "/etc/nginx/nginx.conf")
     assert "clientfp_request_header X-Client-JA4 $clientfp_ja4;" in conf
     assert "clientfp_request_header X-Client-TLSFP $clientfp_tlsfp;" in conf
+    assert "clientfp_request_header X-Client-JA4T $clientfp_ja4t;" in conf

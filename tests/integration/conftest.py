@@ -252,6 +252,7 @@ http {{
     clientfp_request_header X-Client-JA4 $clientfp_ja4;
     clientfp_request_header X-Client-TLSFP $clientfp_tlsfp;
     clientfp_request_header X-Client-HTTP2-FP $clientfp_http2;
+    clientfp_request_header X-Client-JA4T $clientfp_ja4t;
     {http}
 {site}
 }}
